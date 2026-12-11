@@ -1,0 +1,65 @@
+# Miscellaneous
+*.class
+*.log
+*.pyc
+*.swp
+.DS_Store
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+.history/
+.widget_preview/
+__pycache__/
+.atom/
+.build/
+.buildlog/
+.svn/
+.swiftpm/
+migrate_working_dir/
+
+# IDE and local tooling
+*.iml
+*.ipr
+*.iws
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# Flutter / Dart / Pub
+**/doc/api/
+**/ios/Flutter/.last_build_id
+**/Flutter/Generated.xcconfig
+**/Flutter/flutter_export_environment.sh
+**/Flutter/ephemeral/
+**/Pods/
+**/.symlinks/
+**/build/
+coverage/
+
+# Symbolication & obfuscation
+app.*.symbols
+app.*.map.json
+
+# Android & Gradle build/cache artifacts
+android/local.properties
+android/.gradle/
+android/.cxx/
+android/captures/
+android/app/debug/
+android/app/profile/
+android/app/release/
+android/app/outputs/
+android/**/GeneratedPluginRegistrant.java
+
+# Android wrapper scripts/jar (remove if you intentionally version gradle wrapper)
+android/gradle-wrapper.jar
+android/gradlew
+android/gradlew.bat
+
+# Signing keys & keystores (never commit)
+key.properties
+android/key.properties
+**/*.keystore
+**/*.jks
