@@ -571,6 +571,19 @@ class _WordDetailPageState extends State<WordDetailPage> {
                         fontWeight: FontWeight.w700,
                       ),
                     ),
+                    if (entry.partOfSpeech.isNotEmpty ||
+                        entry.pronunciation.isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        [
+                          entry.partOfSpeech,
+                          entry.pronunciation,
+                        ].where((value) => value.isNotEmpty).join('  ·  '),
+                        style: theme.textTheme.bodyLarge?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 16),
                     Text(
                       'Definitions',

@@ -7,6 +7,8 @@ class _FakeDictionary implements DictionaryDataSource {
   static const _entry = DictionaryEntry(
     id: 1,
     word: 'more',
+    partOfSpeech: 'adjective · adverb',
+    pronunciation: '/mɔːr/',
     definition: '1. adj. A greater quantity.\n2. adv. To a larger extent.',
     synonyms: 'additional, extra',
     antonyms: 'less',

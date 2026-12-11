@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as path;
@@ -35,6 +36,8 @@ class DictionaryEntry {
   const DictionaryEntry({
     required this.id,
     required this.word,
+    required this.partOfSpeech,
+    required this.pronunciation,
     required this.definition,
     required this.synonyms,
     required this.antonyms,
@@ -44,6 +47,8 @@ class DictionaryEntry {
 
   final int id;
   final String word;
+  final String partOfSpeech;
+  final String pronunciation;
   final String definition;
   final String synonyms;
   final String antonyms;
@@ -60,25 +65,133 @@ abstract interface class DictionaryDataSource {
 }
 
 class DictionaryRepository implements DictionaryDataSource {
-  Database? _database;
-  Future<Database>? _opening;
+  Database? _headwordsDatabase;
+  Database? _translationsDatabase;
+  Database? _relationsDatabase;
+  Database? _userDatabase;
+  Future<void>? _opening;
 
-  Future<Database> get _db async {
-    if (_database != null) return _database!;
+  Database get _headwords =>
+      _headwordsDatabase ?? (throw StateError('Headword database is not open'));
+  Database get _translations =>
+      _translationsDatabase ??
+      (throw StateError('Translation database is not open'));
+  Database get _relations =>
+      _relationsDatabase ??
+      (throw StateError('Relations database is not open'));
+  Database get _userData =>
+      _userDatabase ?? (throw StateError('User database is not open'));
 
-    final opening = _opening ??= _openDatabase();
+  @override
+  Future<void> open() async {
+    if (_headwordsDatabase != null &&
+        _translationsDatabase != null &&
+        _relationsDatabase != null &&
+        _userDatabase != null) {
+      return;
+    }
+
+    final opening = _opening ??= _openDatabases();
     try {
-      final database = await opening;
-      _database = database;
-      return database;
+      await opening;
     } finally {
       _opening = null;
     }
   }
 
-  @override
-  Future<void> open() async {
-    await _db;
+  Future<void> _openDatabases() async {
+    final openedDatabases = <Database>[];
+    try {
+      _headwordsDatabase = await _openAssetDatabase(
+        'assets/dictionary/headwords.db',
+        'headwords.db',
+      );
+      openedDatabases.add(_headwordsDatabase!);
+
+      _translationsDatabase = await _openAssetDatabase(
+        'assets/dictionary/translations.db',
+        'translations.db',
+      );
+      openedDatabases.add(_translationsDatabase!);
+
+      _relationsDatabase = await _openAssetDatabase(
+        'assets/dictionary/relations.db',
+        'relations.db',
+      );
+      openedDatabases.add(_relationsDatabase!);
+
+      final userDatabasePath = path.join(
+        await getDatabasesPath(),
+        'lafz_user_data.db',
+      );
+      _userDatabase = await openDatabase(
+        userDatabasePath,
+        version: 1,
+        onCreate: (database, version) async {
+          await database.execute(
+            'CREATE TABLE favorites (word TEXT PRIMARY KEY)',
+          );
+        },
+      );
+    } catch (_) {
+      for (final database in openedDatabases.reversed) {
+        await database.close();
+      }
+      _headwordsDatabase = null;
+      _translationsDatabase = null;
+      _relationsDatabase = null;
+      _userDatabase = null;
+      rethrow;
+    }
+  }
+
+  Future<Database> _openAssetDatabase(
+    String assetName,
+    String databaseName,
+  ) async {
+    final asset = await rootBundle.load(assetName);
+    final bytes = asset.buffer.asUint8List(
+      asset.offsetInBytes,
+      asset.lengthInBytes,
+    );
+    if (bytes.lengthInBytes < 64) {
+      throw FormatException(
+        'Dictionary database asset is truncated: $assetName',
+      );
+    }
+    final assetVersion = ByteData.sublistView(bytes).getUint32(60, Endian.big);
+
+    final databasePath = path.join(await getDatabasesPath(), databaseName);
+    final databaseFile = File(databasePath);
+    await databaseFile.parent.create(recursive: true);
+
+    var installAsset = !await databaseFile.exists();
+    if (!installAsset) {
+      installAsset = await databaseFile.length() != bytes.lengthInBytes;
+    }
+    if (!installAsset) {
+      final installed = await openDatabase(databasePath, readOnly: true);
+      try {
+        final version = await installed.rawQuery('PRAGMA user_version');
+        installAsset = version.single.values.single != assetVersion;
+      } finally {
+        await installed.close();
+      }
+    }
+
+    if (installAsset) {
+      final temporaryFile = File('$databasePath.tmp');
+      try {
+        await temporaryFile.writeAsBytes(bytes, flush: true);
+        if (await databaseFile.exists()) await databaseFile.delete();
+        await temporaryFile.rename(databasePath);
+      } on FileSystemException {
+        if (await temporaryFile.exists()) await temporaryFile.delete();
+        rethrow;
+      }
+    }
+
+    return openDatabase(databasePath, readOnly: true);
   }
 
   @override
@@ -86,44 +199,127 @@ class DictionaryRepository implements DictionaryDataSource {
     final term = query.trim();
     if (term.isEmpty) return const [];
 
-    final database = await _db;
+    await open();
     final escapedTerm = _escapeLike(term);
-    final englishPrefixResults = await _queryEntries(
-      database,
-      '$escapedTerm%',
-      term,
-    );
+    final englishPrefixResults = await _queryEnglish('$escapedTerm%', term);
     if (englishPrefixResults.isNotEmpty) return englishPrefixResults;
 
     if (term.length > 1) {
-      final englishContainsResults = await _queryEntries(
-        database,
+      final englishContainsResults = await _queryEnglish(
         '%$escapedTerm%',
         term,
       );
       if (englishContainsResults.isNotEmpty) return englishContainsResults;
     }
 
-    final urduPrefixResults = await _queryMeanings(database, '$escapedTerm%');
+    final urduPrefixResults = await _queryMeanings('$escapedTerm%');
     if (urduPrefixResults.isNotEmpty || term.length < 2) {
       return urduPrefixResults;
     }
-    return _queryMeanings(database, '%$escapedTerm%');
+    return _queryMeanings('%$escapedTerm%');
+  }
+
+  Future<List<EntrySummary>> _queryEnglish(
+    String pattern,
+    String exactTerm,
+  ) async {
+    final entries = await _headwords.rawQuery(
+      r'''
+      SELECT id, word
+      FROM entries
+      WHERE word LIKE ? ESCAPE '\'
+      ORDER BY CASE WHEN word = ? COLLATE NOCASE THEN 0 ELSE 1 END,
+               word COLLATE NOCASE
+      LIMIT 25
+      ''',
+      [pattern, exactTerm],
+    );
+    return _summariesForEntries(entries);
+  }
+
+  Future<List<EntrySummary>> _queryMeanings(String pattern) async {
+    final matches = await _translations.rawQuery(
+      r'''
+      WITH matching_entries AS (
+          SELECT entry_id, MIN(id) AS meaning_id
+          FROM meanings
+          WHERE text LIKE ? ESCAPE '\'
+          GROUP BY entry_id
+          UNION
+          SELECT entry_id, MIN(id) AS meaning_id
+          FROM meanings
+          WHERE roman LIKE ? ESCAPE '\'
+          GROUP BY entry_id
+      )
+      SELECT matches.entry_id, m.text AS first_meaning
+      FROM matching_entries AS matches
+      JOIN meanings AS m ON m.id = matches.meaning_id
+      ORDER BY m.text COLLATE NOCASE
+      LIMIT 25
+      ''',
+      [pattern, pattern],
+    );
+    if (matches.isEmpty) return const [];
+
+    final ids = matches.map((row) => row['entry_id']! as int).toList();
+    final entries = await _headwords.query(
+      'entries',
+      columns: ['id', 'word'],
+      where: 'id IN (${List.filled(ids.length, '?').join(', ')})',
+      whereArgs: ids,
+    );
+    final wordsById = {
+      for (final entry in entries)
+        entry['id']! as int: entry['word']! as String,
+    };
+
+    return [
+      for (final match in matches)
+        if (wordsById[match['entry_id']] case final word?)
+          EntrySummary(
+            id: match['entry_id']! as int,
+            word: word,
+            firstMeaning: match['first_meaning'] as String?,
+          ),
+    ];
+  }
+
+  Future<List<EntrySummary>> _summariesForEntries(
+    List<Map<String, Object?>> entries,
+  ) async {
+    if (entries.isEmpty) return const [];
+    final ids = entries.map((entry) => entry['id']! as int).toList();
+    final meanings = await _translations.query(
+      'meanings',
+      columns: ['entry_id', 'text'],
+      where: 'entry_id IN (${List.filled(ids.length, '?').join(', ')})',
+      whereArgs: ids,
+      orderBy: 'id',
+    );
+    final firstMeaningById = <int, String>{};
+    for (final meaning in meanings) {
+      firstMeaningById.putIfAbsent(
+        meaning['entry_id']! as int,
+        () => meaning['text']! as String,
+      );
+    }
+
+    return [
+      for (final entry in entries)
+        EntrySummary(
+          id: entry['id']! as int,
+          word: entry['word']! as String,
+          firstMeaning: firstMeaningById[entry['id']],
+        ),
+    ];
   }
 
   @override
   Future<DictionaryEntry?> getEntry(int id) async {
-    final database = await _db;
-    final rows = await database.query(
+    await open();
+    final rows = await _headwords.query(
       'entries',
-      columns: [
-        'id',
-        'word',
-        'definition',
-        'synonyms',
-        'antonyms',
-        'related_words',
-      ],
+      columns: ['id', 'word', 'part_of_speech', 'pronunciation', 'definition'],
       where: 'id = ?',
       whereArgs: [id],
       limit: 1,
@@ -131,21 +327,36 @@ class DictionaryRepository implements DictionaryDataSource {
     if (rows.isEmpty) return null;
 
     final row = rows.first;
-    final meanings = await database.query(
+    final meanings = await _translations.query(
       'meanings',
       columns: ['text', 'roman'],
       where: 'entry_id = ?',
       whereArgs: [id],
       orderBy: 'id',
     );
+    final relations = await _relations.query(
+      'relations',
+      columns: ['relation_type', 'word'],
+      where: 'entry_id = ?',
+      whereArgs: [id],
+      orderBy: 'id',
+    );
+    final wordsByType = <String, List<String>>{};
+    for (final relation in relations) {
+      wordsByType
+          .putIfAbsent(relation['relation_type']! as String, () => [])
+          .add(relation['word']! as String);
+    }
 
     return DictionaryEntry(
       id: row['id']! as int,
       word: row['word']! as String,
+      partOfSpeech: row['part_of_speech']! as String,
+      pronunciation: row['pronunciation']! as String,
       definition: row['definition']! as String,
-      synonyms: row['synonyms']! as String,
-      antonyms: row['antonyms']! as String,
-      relatedWords: row['related_words']! as String,
+      synonyms: (wordsByType['synonym'] ?? const []).join(', '),
+      antonyms: (wordsByType['antonym'] ?? const []).join(', '),
+      relatedWords: (wordsByType['related'] ?? const []).join(', '),
       meanings: meanings
           .map(
             (meaning) => Meaning(
@@ -159,7 +370,8 @@ class DictionaryRepository implements DictionaryDataSource {
 
   @override
   Future<bool> isFavorite(String word) async {
-    final rows = await (await _db).query(
+    await open();
+    final rows = await _userData.query(
       'favorites',
       columns: ['word'],
       where: 'word = ?',
@@ -171,108 +383,18 @@ class DictionaryRepository implements DictionaryDataSource {
 
   @override
   Future<void> setFavorite(String word, bool isFavorite) async {
-    final database = await _db;
+    await open();
     if (isFavorite) {
-      await database.insert('favorites', {
+      await _userData.insert('favorites', {
         'word': word,
       }, conflictAlgorithm: ConflictAlgorithm.replace);
     } else {
-      await database.delete('favorites', where: 'word = ?', whereArgs: [word]);
+      await _userData.delete('favorites', where: 'word = ?', whereArgs: [word]);
     }
   }
 
-  Future<List<EntrySummary>> _queryEntries(
-    Database database,
-    String pattern,
-    String exactTerm,
-  ) async {
-    final rows = await database.rawQuery(
-      r'''
-      SELECT e.id, e.word, (
-          SELECT m.text
-          FROM meanings AS m
-          WHERE m.entry_id = e.id
-          ORDER BY m.id
-          LIMIT 1
-      ) AS first_meaning
-      FROM entries AS e
-      WHERE e.word LIKE ? ESCAPE '\'
-      ORDER BY CASE WHEN e.word = ? COLLATE NOCASE THEN 0 ELSE 1 END,
-               e.word COLLATE NOCASE
-      LIMIT 25
-      ''',
-      [pattern, exactTerm],
-    );
-    return rows.map(EntrySummary.fromMap).toList(growable: false);
-  }
-
-  Future<List<EntrySummary>> _queryMeanings(
-    Database database,
-    String pattern,
-  ) async {
-    final rows = await database.rawQuery(
-      r'''
-      WITH matching_entries AS (
-          SELECT entry_id, MIN(id) AS meaning_id
-          FROM meanings
-          WHERE text LIKE ? ESCAPE '\'
-          GROUP BY entry_id
-          UNION
-          SELECT entry_id, MIN(id) AS meaning_id
-          FROM meanings
-          WHERE roman LIKE ? ESCAPE '\'
-          GROUP BY entry_id
-      )
-      SELECT e.id, e.word, m.text AS first_meaning
-      FROM matching_entries AS matches
-      JOIN entries AS e ON e.id = matches.entry_id
-      JOIN meanings AS m ON m.id = matches.meaning_id
-      ORDER BY e.word COLLATE NOCASE
-      LIMIT 25
-      ''',
-      [pattern, pattern],
-    );
-    return rows.map(EntrySummary.fromMap).toList(growable: false);
-  }
-
-  Future<Database> _openDatabase() async {
-    final asset = await rootBundle.load('assets/lexicon.db');
-    final bytes = asset.buffer.asUint8List(
-      asset.offsetInBytes,
-      asset.lengthInBytes,
-    );
-    final databasePath = path.join(await getDatabasesPath(), 'lafz_lexicon.db');
-    final databaseFile = File(databasePath);
-
-    await databaseFile.parent.create(recursive: true);
-    if (!await databaseFile.exists() ||
-        await databaseFile.length() != bytes.length) {
-      final temporaryFile = File('$databasePath.tmp');
-      try {
-        await temporaryFile.writeAsBytes(bytes, flush: true);
-        if (await databaseFile.exists()) await databaseFile.delete();
-        await temporaryFile.rename(databasePath);
-      } on FileSystemException {
-        if (await temporaryFile.exists()) await temporaryFile.delete();
-        rethrow;
-      }
-    }
-
-    return openDatabase(
-      databasePath,
-      version: 1,
-      onOpen: (database) async {
-        await database.execute(
-          'CREATE TABLE IF NOT EXISTS favorites (word TEXT PRIMARY KEY)',
-        );
-      },
-    );
-  }
-
-  String _escapeLike(String value) {
-    return value
-        .replaceAll(r'\', r'\\')
-        .replaceAll('%', r'\%')
-        .replaceAll('_', r'\_');
-  }
+  String _escapeLike(String value) => value
+      .replaceAll(r'\', r'\\')
+      .replaceAll('%', r'\%')
+      .replaceAll('_', r'\_');
 }
