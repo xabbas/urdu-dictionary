@@ -100,6 +100,12 @@ abstract interface class ExploreDataSource {
   Future<void> clearRecents();
 }
 
+/// Small key/value settings kept on the device (colour theme, dark mode).
+abstract interface class SettingsDataSource {
+  Future<String?> getSetting(String name);
+  Future<void> setSetting(String name, String value);
+}
+
 /// What the home screen shows: today's word and picks, ready to display.
 class HomeSnapshot {
   const HomeSnapshot({
@@ -128,7 +134,8 @@ class DictionaryRepository
         DictionaryDataSource,
         WordOfDayDataSource,
         ExploreDataSource,
-        HomeDataSource {
+        HomeDataSource,
+        SettingsDataSource {
   final _entryCache = <int, DictionaryEntry>{};
   Database? _headwordsDatabase;
   Database? _translationsDatabase;
@@ -191,7 +198,7 @@ class DictionaryRepository
       );
       _userDatabase = await openDatabase(
         userDatabasePath,
-        version: 4,
+        version: 5,
         onCreate: (database, version) async {
           await database.execute(
             'CREATE TABLE favorites (word TEXT PRIMARY KEY)',
@@ -206,6 +213,9 @@ class DictionaryRepository
           await database.execute(
             'CREATE TABLE daily_cache (day INTEGER PRIMARY KEY, '
             'wotd_id INTEGER, pick_ids TEXT NOT NULL)',
+          );
+          await database.execute(
+            'CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)',
           );
         },
         onUpgrade: (database, oldVersion, newVersion) async {
@@ -225,6 +235,12 @@ class DictionaryRepository
             await database.execute(
               'CREATE TABLE IF NOT EXISTS daily_cache (day INTEGER PRIMARY KEY, '
               'wotd_id INTEGER, pick_ids TEXT NOT NULL)',
+            );
+          }
+          if (oldVersion < 5) {
+            await database.execute(
+              'CREATE TABLE IF NOT EXISTS settings '
+              '(name TEXT PRIMARY KEY, value TEXT NOT NULL)',
             );
           }
         },
@@ -771,6 +787,28 @@ class DictionaryRepository
     }
     final summaries = await _summariesForEntries(picked);
     return summaries.where((summary) => summary.firstMeaning != null).toList();
+  }
+
+  @override
+  Future<String?> getSetting(String name) async {
+    await open();
+    final rows = await _userData.query(
+      'settings',
+      columns: ['value'],
+      where: 'name = ?',
+      whereArgs: [name],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : rows.first['value'] as String?;
+  }
+
+  @override
+  Future<void> setSetting(String name, String value) async {
+    await open();
+    await _userData.insert('settings', {
+      'name': name,
+      'value': value,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   // ---- Daily cache: today and tomorrow are worked out ahead of time ----

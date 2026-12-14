@@ -6,6 +6,7 @@ import 'app_style.dart';
 import 'common_widgets.dart';
 import 'data/dictionary_repository.dart';
 import 'legal_pages.dart';
+import 'palette_picker.dart';
 import 'word_lists.dart';
 
 /// Library, appearance and about. Replaces the old full-screen menu.
@@ -16,12 +17,16 @@ class ProfileTab extends StatefulWidget {
     required this.onOpenEntry,
     required this.themeMode,
     required this.onThemeModeChanged,
+    required this.palette,
+    required this.onPaletteChanged,
   });
 
   final DictionaryDataSource repository;
   final OpenEntry onOpenEntry;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeModeChanged;
+  final LafzPalette palette;
+  final ValueChanged<LafzPalette> onPaletteChanged;
 
   @override
   State<ProfileTab> createState() => _ProfileTabState();
@@ -32,10 +37,16 @@ class _ProfileTabState extends State<ProfileTab> {
 
   bool get _followsDevice => _mode == ThemeMode.system;
 
-  bool _isDark(BuildContext context) =>
-      _mode == ThemeMode.dark ||
-      (_mode == ThemeMode.system &&
-          MediaQuery.platformBrightnessOf(context) == Brightness.dark);
+  /// Black and White set the light or dark look themselves.
+  bool get _locked => widget.palette.forcedBrightness != null;
+
+  bool _isDark(BuildContext context) {
+    final forced = widget.palette.forcedBrightness;
+    if (forced != null) return forced == Brightness.dark;
+    return _mode == ThemeMode.dark ||
+        (_mode == ThemeMode.system &&
+            MediaQuery.platformBrightnessOf(context) == Brightness.dark);
+  }
 
   ExploreDataSource? get _explore {
     final repository = widget.repository;
@@ -125,12 +136,44 @@ class _ProfileTabState extends State<ProfileTab> {
                 label: 'Appearance',
                 children: [
                   _MenuTile(
+                    icon: Icons.palette_outlined,
+                    title: 'Color theme',
+                    subtitle: widget.palette.label,
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 18,
+                          height: 18,
+                          decoration: BoxDecoration(
+                            color: scheme.primary,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ],
+                    ),
+                    onTap: () => unawaited(
+                      showPaletteSheet(
+                        context,
+                        current: widget.palette,
+                        onChanged: widget.onPaletteChanged,
+                      ),
+                    ),
+                  ),
+                  _MenuTile(
                     icon: Icons.dark_mode_outlined,
                     title: 'Dark mode',
-                    subtitle: 'Dark & light',
+                    subtitle: _locked
+                        ? 'Set by the ${widget.palette.label} theme'
+                        : 'Dark & light',
                     trailing: Switch(
                       value: isDark,
-                      onChanged: _followsDevice
+                      onChanged: (_locked || _followsDevice)
                           ? null
                           : (on) => _setMode(
                               on ? ThemeMode.dark : ThemeMode.light,
@@ -142,12 +185,14 @@ class _ProfileTabState extends State<ProfileTab> {
                     title: 'Match device',
                     subtitle: 'Follow the system theme',
                     trailing: Switch(
-                      value: _followsDevice,
-                      onChanged: (on) => _setMode(
-                        on
-                            ? ThemeMode.system
-                            : (isDark ? ThemeMode.dark : ThemeMode.light),
-                      ),
+                      value: !_locked && _followsDevice,
+                      onChanged: _locked
+                          ? null
+                          : (on) => _setMode(
+                              on
+                                  ? ThemeMode.system
+                                  : (isDark ? ThemeMode.dark : ThemeMode.light),
+                            ),
                     ),
                   ),
                 ],

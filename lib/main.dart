@@ -15,45 +15,94 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final repository = DictionaryRepository();
 
-  // Open the databases and get today's word and picks ready before the first
-  // frame, so the home screen never appears empty. Both are quick once the
-  // databases are installed and today's content is cached.
+  // Open the databases, read the saved theme and get today's word and picks
+  // ready before the first frame, so the home screen never appears empty or
+  // flashes the wrong colours.
+  var palette = LafzPalette.sepia;
+  var themeMode = ThemeMode.system;
   HomeSnapshot? home;
   try {
     await repository.open();
+    palette = LafzPalette.fromName(await repository.getSetting('palette'));
+    final savedMode = await repository.getSetting('themeMode');
+    themeMode = ThemeMode.values.firstWhere(
+      (mode) => mode.name == savedMode,
+      orElse: () => ThemeMode.system,
+    );
     home = await repository.getHomeSnapshot(DateTime.now());
   } on Object {
     // The home screen will retry and show the error itself.
   }
-  runApp(LafzApp(repository: repository, initialHome: home));
+  runApp(
+    LafzApp(
+      repository: repository,
+      initialHome: home,
+      initialPalette: palette,
+      initialThemeMode: themeMode,
+    ),
+  );
 }
 
 class LafzApp extends StatefulWidget {
-  const LafzApp({super.key, required this.repository, this.initialHome});
+  const LafzApp({
+    super.key,
+    required this.repository,
+    this.initialHome,
+    this.initialPalette = LafzPalette.sepia,
+    this.initialThemeMode = ThemeMode.system,
+  });
 
   final DictionaryDataSource repository;
   final HomeSnapshot? initialHome;
+  final LafzPalette initialPalette;
+  final ThemeMode initialThemeMode;
 
   @override
   State<LafzApp> createState() => _LafzAppState();
 }
 
 class _LafzAppState extends State<LafzApp> {
-  ThemeMode _themeMode = ThemeMode.system;
+  late LafzPalette _palette = widget.initialPalette;
+  late ThemeMode _themeMode = widget.initialThemeMode;
+
+  void _save(String name, String value) {
+    final repository = widget.repository;
+    if (repository is SettingsDataSource) {
+      unawaited(
+        (repository as SettingsDataSource)
+            .setSetting(name, value)
+            .catchError((Object _) {}),
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
+    // Black and White decide the light or dark look themselves.
+    final forced = _palette.forcedBrightness;
+    final mode = forced == null
+        ? _themeMode
+        : (forced == Brightness.dark ? ThemeMode.dark : ThemeMode.light);
+
     return MaterialApp(
       title: 'Lafz',
       debugShowCheckedModeBanner: false,
-      themeMode: _themeMode,
-      theme: lafzTheme(Brightness.light),
-      darkTheme: lafzTheme(Brightness.dark),
+      themeMode: mode,
+      theme: lafzTheme(Brightness.light, palette: _palette),
+      darkTheme: lafzTheme(Brightness.dark, palette: _palette),
       home: LafzShell(
         repository: widget.repository,
         initialHome: widget.initialHome,
         themeMode: _themeMode,
-        onThemeModeChanged: (mode) => setState(() => _themeMode = mode),
+        onThemeModeChanged: (mode) {
+          setState(() => _themeMode = mode);
+          _save('themeMode', mode.name);
+        },
+        palette: _palette,
+        onPaletteChanged: (palette) {
+          setState(() => _palette = palette);
+          _save('palette', palette.name);
+        },
       ),
     );
   }
@@ -67,12 +116,16 @@ class LafzShell extends StatefulWidget {
     this.initialHome,
     required this.themeMode,
     required this.onThemeModeChanged,
+    required this.palette,
+    required this.onPaletteChanged,
   });
 
   final DictionaryDataSource repository;
   final HomeSnapshot? initialHome;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeModeChanged;
+  final LafzPalette palette;
+  final ValueChanged<LafzPalette> onPaletteChanged;
 
   @override
   State<LafzShell> createState() => _LafzShellState();
@@ -178,6 +231,8 @@ class _LafzShellState extends State<LafzShell> {
               onOpenEntry: _openEntry,
               themeMode: widget.themeMode,
               onThemeModeChanged: widget.onThemeModeChanged,
+              palette: widget.palette,
+              onPaletteChanged: widget.onPaletteChanged,
             ),
           ],
         ),

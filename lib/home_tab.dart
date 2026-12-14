@@ -721,7 +721,6 @@ class _WordOfDayCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
     final ink = scheme.onPrimaryContainer;
     final meaning = entry.meanings.isEmpty ? null : entry.meanings.first;
     final definition = firstDefinition(entry.definition);
@@ -750,9 +749,7 @@ class _WordOfDayCard extends StatelessWidget {
             gradient: LinearGradient(
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
-              colors: isDark
-                  ? const [Color(0xFF30230F), Color(0xFF1F1810)]
-                  : const [Color(0xFFF7E8C6), Color(0xFFEDCF99)],
+              colors: lafzCardGradient(scheme),
             ),
           ),
           child: InkWell(
