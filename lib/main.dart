@@ -135,9 +135,17 @@ class _DictionaryHomePageState extends State<DictionaryHomePage> {
     }
   }
 
+  /// The repository as a [WordOfDayDataSource], or null (e.g. in test fakes).
+  WordOfDayDataSource? get _wordSource {
+    final repository = widget.repository;
+    return repository is WordOfDayDataSource
+        ? repository as WordOfDayDataSource
+        : null;
+  }
+
   Future<void> _loadWordOfTheDay() async {
-    final source = widget.repository;
-    if (source is! WordOfDayDataSource) {
+    final source = _wordSource;
+    if (source == null) {
       if (mounted) setState(() => _wordOfDayDone = true);
       return;
     }
@@ -158,10 +166,34 @@ class _DictionaryHomePageState extends State<DictionaryHomePage> {
     }
   }
 
+  Future<void> _toggleWordOfDaySaved() async {
+    final current = _wordOfDay;
+    if (current == null) return;
+    final word = current.entry.word;
+    final lower = word.toLowerCase();
+    final wasSaved = _saved.any((saved) => saved.word.toLowerCase() == lower);
+
+    // Update the button immediately, then store it.
+    setState(() {
+      _saved = wasSaved
+          ? _saved.where((saved) => saved.word.toLowerCase() != lower).toList()
+          : [..._saved, current.summary];
+    });
+    try {
+      await widget.repository.setFavorite(word, !wasSaved);
+    } on Exception catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Bookmark could not be saved: $error')),
+      );
+    }
+    if (mounted) unawaited(_refreshSaved());
+  }
+
   Future<void> _hideWordOfTheDay() async {
     final current = _wordOfDay;
-    final source = widget.repository;
-    if (current == null || source is! WordOfDayDataSource) return;
+    final source = _wordSource;
+    if (current == null || source == null) return;
 
     final word = current.entry.word;
     final messenger = ScaffoldMessenger.of(context);
@@ -205,7 +237,9 @@ class _DictionaryHomePageState extends State<DictionaryHomePage> {
     _debounce?.cancel();
     setState(() {
       _searchError = null;
-      _results = const [];
+      // Keep the previous results on screen; they are swapped in place when
+      // the new ones arrive, so the pane does not flash or collapse.
+      if (term.isEmpty) _results = const [];
       _isSearching = term.isNotEmpty && _isReady;
     });
 
@@ -281,12 +315,12 @@ class _DictionaryHomePageState extends State<DictionaryHomePage> {
   }
 
   void _openHiddenWords() {
-    final source = widget.repository;
-    if (source is! WordOfDayDataSource) return;
+    final source = _wordSource;
+    if (source == null) return;
     unawaited(
-      Navigator.of(context).push(
-        LafzRoute<void>(builder: (_) => HiddenWordsPage(source: source)),
-      ),
+      Navigator.of(
+        context,
+      ).push(LafzRoute<void>(builder: (_) => HiddenWordsPage(source: source))),
     );
   }
 
@@ -568,7 +602,13 @@ class _DictionaryHomePageState extends State<DictionaryHomePage> {
           _WordOfDayCard(
             entry: wordOfDay.entry,
             date: DateTime.now(),
+            isSaved: _saved.any(
+              (saved) =>
+                  saved.word.toLowerCase() ==
+                  wordOfDay.entry.word.toLowerCase(),
+            ),
             onTap: () => unawaited(_openEntry(wordOfDay.summary)),
+            onToggleSaved: () => unawaited(_toggleWordOfDaySaved()),
             onHide: widget.repository is WordOfDayDataSource
                 ? () => unawaited(_hideWordOfTheDay())
                 : null,
@@ -643,32 +683,40 @@ class _DictionaryHomePageState extends State<DictionaryHomePage> {
         ),
       );
     }
-    if (_isSearching) return const SizedBox.shrink();
-    if (_results.isEmpty) return _buildEmptyState(theme, query);
+    if (_results.isEmpty) {
+      return _isSearching
+          ? const SizedBox.shrink()
+          : _buildEmptyState(theme, query);
+    }
 
     return Align(
       alignment: Alignment.topCenter,
       child: Padding(
         padding: const EdgeInsets.only(bottom: 16),
-        child: Material(
-          color: scheme.surface,
-          shape: cardShape(scheme),
-          clipBehavior: Clip.antiAlias,
-          child: ListView.separated(
-            shrinkWrap: true,
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            itemCount: _results.length,
-            separatorBuilder: (_, __) =>
-                Divider(height: 1, indent: 54, color: scheme.outlineVariant),
-            itemBuilder: (context, index) {
-              final result = _results[index];
-              return _SearchResultTile(
-                key: ValueKey('entry-result-${result.id}'),
-                result: result,
-                query: query,
-                onTap: () => unawaited(_openEntry(result)),
-              );
-            },
+        child: AnimatedSize(
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+          alignment: Alignment.topCenter,
+          child: Material(
+            color: scheme.surface,
+            shape: cardShape(scheme),
+            clipBehavior: Clip.antiAlias,
+            child: ListView.separated(
+              shrinkWrap: true,
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              itemCount: _results.length,
+              separatorBuilder: (_, __) =>
+                  Divider(height: 1, indent: 54, color: scheme.outlineVariant),
+              itemBuilder: (context, index) {
+                final result = _results[index];
+                return _SearchResultTile(
+                  key: ValueKey('entry-result-${result.id}'),
+                  result: result,
+                  query: query,
+                  onTap: () => unawaited(_openEntry(result)),
+                );
+              },
+            ),
           ),
         ),
       ),
@@ -703,8 +751,18 @@ class _DictionaryHomePageState extends State<DictionaryHomePage> {
 }
 
 const _months = [
-  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
 ];
 const _weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
@@ -716,17 +774,47 @@ String? _firstDefinition(String definition) {
   return null;
 }
 
+/// "noun" -> "n.", "adjective" -> "adj." and so on.
+String _shortPartOfSpeech(String value) {
+  const abbreviations = {
+    'noun': 'n.',
+    'verb': 'v.',
+    'adjective': 'adj.',
+    'adverb': 'adv.',
+    'pronoun': 'pron.',
+    'preposition': 'prep.',
+    'conjunction': 'conj.',
+    'interjection': 'interj.',
+    'article': 'art.',
+    'determiner': 'det.',
+    'numeral': 'num.',
+    'abbreviation': 'abbr.',
+    'prefix': 'pref.',
+    'suffix': 'suff.',
+  };
+  final normalized = value.trim().toLowerCase().replaceAll('.', '');
+  if (normalized.isEmpty) return '';
+  final first = normalized.split(RegExp(r'[\s,;/]+')).first;
+  final known = abbreviations[normalized] ?? abbreviations[first];
+  if (known != null) return known;
+  return first.length <= 4 ? '$first.' : '${first.substring(0, 4)}.';
+}
+
 class _WordOfDayCard extends StatelessWidget {
   const _WordOfDayCard({
     required this.entry,
     required this.date,
+    required this.isSaved,
     required this.onTap,
+    required this.onToggleSaved,
     this.onHide,
   });
 
   final DictionaryEntry entry;
   final DateTime date;
+  final bool isSaved;
   final VoidCallback onTap;
+  final VoidCallback onToggleSaved;
   final VoidCallback? onHide;
 
   @override
@@ -737,10 +825,7 @@ class _WordOfDayCard extends StatelessWidget {
     final ink = scheme.onPrimaryContainer;
     final meaning = entry.meanings.isEmpty ? null : entry.meanings.first;
     final definition = _firstDefinition(entry.definition);
-    final subtitle = [
-      entry.partOfSpeech,
-      entry.pronunciation,
-    ].where((value) => value.isNotEmpty).join('  ·  ');
+    final pos = _shortPartOfSpeech(entry.partOfSpeech);
     final dateLabel =
         '${_weekdays[date.weekday - 1]} · ${date.day} ${_months[date.month - 1]}';
 
@@ -752,11 +837,6 @@ class _WordOfDayCard extends StatelessWidget {
         bottomLeft: Radius.circular(8),
       ),
       side: BorderSide(color: scheme.primary.withValues(alpha: 0.22)),
-    );
-
-    Widget rule(double thickness) => Container(
-      height: thickness,
-      color: scheme.primary.withValues(alpha: 0.35),
     );
 
     return Semantics(
@@ -779,148 +859,179 @@ class _WordOfDayCard extends StatelessWidget {
           child: InkWell(
             key: const ValueKey('word-of-the-day'),
             onTap: onTap,
-            child: Stack(
-              children: [
-                Positioned(
-                  right: -4,
-                  bottom: -46,
-                  child: ExcludeSemantics(
-                    child: Text(
-                      entry.word.isEmpty
-                          ? ''
-                          : entry.word.substring(0, 1).toUpperCase(),
-                      style: serifStyle(
-                        null,
-                        fontSize: 210,
-                        height: 1,
-                        fontWeight: FontWeight.w700,
-                        color: scheme.primary.withValues(alpha: 0.10),
-                      ),
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(24, 22, 24, 20),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(22, 20, 22, 18),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
                     children: [
-                      Row(
-                        children: [
-                          Container(
-                            width: 7,
-                            height: 7,
-                            decoration: BoxDecoration(
-                              color: scheme.primary,
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            'WORD OF THE DAY',
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: scheme.primary,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 1.8,
-                            ),
-                          ),
-                          const Spacer(),
-                          Text(
-                            dateLabel,
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: ink.withValues(alpha: 0.65),
-                            ),
-                          ),
-                        ],
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          color: scheme.primary,
+                          shape: BoxShape.circle,
+                        ),
                       ),
-                      const SizedBox(height: 14),
-                      rule(1.2),
-                      const SizedBox(height: 3),
-                      rule(0.6),
-                      const SizedBox(height: 18),
+                      const SizedBox(width: 8),
                       Text(
-                        entry.word,
-                        style: serifStyle(
-                          theme.textTheme.displaySmall,
-                          fontSize: 42,
-                          height: 1.05,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: -0.5,
-                          color: ink,
+                        'WORD OF THE DAY',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: scheme.primary,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 1.8,
                         ),
                       ),
-                      if (subtitle.isNotEmpty) ...[
-                        const SizedBox(height: 6),
-                        Text(
-                          subtitle,
-                          style: serifStyle(
-                            theme.textTheme.bodyLarge,
-                            fontStyle: FontStyle.italic,
-                            color: ink.withValues(alpha: 0.7),
-                          ),
+                      const Spacer(),
+                      Text(
+                        dateLabel,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: ink.withValues(alpha: 0.65),
                         ),
-                      ],
-                      if (meaning != null) ...[
-                        const SizedBox(height: 16),
-                        SizedBox(
-                          width: double.infinity,
-                          child: UrduText(
-                            meaning.text,
-                            maxLines: 2,
-                            textAlign: TextAlign.start,
-                            style: theme.textTheme.headlineSmall?.copyWith(
-                              fontSize: 28,
-                              height: 1.6,
-                              color: scheme.primary,
-                            ),
-                          ),
-                        ),
-                      ],
-                      if (definition != null) ...[
-                        const SizedBox(height: 10),
-                        Text(
-                          definition,
-                          maxLines: 3,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            height: 1.5,
-                            color: ink.withValues(alpha: 0.86),
-                          ),
-                        ),
-                      ],
-                      const SizedBox(height: 18),
-                      Row(
-                        children: [
-                          Text(
-                            'Read full entry',
-                            style: theme.textTheme.labelLarge?.copyWith(
-                              color: scheme.primary,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Icon(
-                            Icons.arrow_forward_rounded,
-                            size: 18,
-                            color: scheme.primary,
-                          ),
-                          const Spacer(),
-                          if (onHide != null)
-                            IconButton(
-                              tooltip: 'Do not show this word again',
-                              visualDensity: VisualDensity.compact,
-                              onPressed: onHide,
-                              icon: Icon(
-                                Icons.visibility_off_outlined,
-                                size: 20,
-                                color: ink.withValues(alpha: 0.6),
-                              ),
-                            ),
-                        ],
                       ),
                     ],
                   ),
-                ),
-              ],
+                  const SizedBox(height: 26),
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      entry.word,
+                      maxLines: 1,
+                      textAlign: TextAlign.center,
+                      style: serifStyle(
+                        theme.textTheme.displaySmall,
+                        fontSize: 46,
+                        height: 1.05,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -0.6,
+                        color: ink,
+                      ),
+                    ),
+                  ),
+                  if (meaning != null) ...[
+                    const SizedBox(height: 10),
+                    UrduText(
+                      meaning.text,
+                      maxLines: 2,
+                      style: theme.textTheme.headlineSmall?.copyWith(
+                        fontSize: 28,
+                        height: 1.6,
+                        color: scheme.primary,
+                      ),
+                    ),
+                  ],
+                  if (definition != null) ...[
+                    const SizedBox(height: 8),
+                    Text.rich(
+                      TextSpan(
+                        children: [
+                          if (pos.isNotEmpty)
+                            TextSpan(
+                              text: '($pos) ',
+                              style: TextStyle(
+                                fontWeight: FontWeight.w700,
+                                fontStyle: FontStyle.italic,
+                                color: scheme.primary,
+                              ),
+                            ),
+                          TextSpan(text: definition),
+                        ],
+                      ),
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        height: 1.5,
+                        color: ink.withValues(alpha: 0.86),
+                      ),
+                    ),
+                  ] else if (pos.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      '($pos)',
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontStyle: FontStyle.italic,
+                        color: scheme.primary,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 20),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      _TileAction(
+                        icon: isSaved
+                            ? Icons.bookmark_rounded
+                            : Icons.bookmark_border_rounded,
+                        tooltip: isSaved ? 'Remove bookmark' : 'Bookmark word',
+                        active: isSaved,
+                        onTap: onToggleSaved,
+                      ),
+                      const SizedBox(width: 14),
+                      _TileAction(
+                        icon: Icons.arrow_forward_rounded,
+                        tooltip: 'Read full entry',
+                        onTap: onTap,
+                      ),
+                      if (onHide != null) ...[
+                        const SizedBox(width: 14),
+                        _TileAction(
+                          icon: Icons.visibility_off_outlined,
+                          tooltip: 'Do not show this word again',
+                          onTap: onHide!,
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _TileAction extends StatelessWidget {
+  const _TileAction({
+    required this.icon,
+    required this.tooltip,
+    required this.onTap,
+    this.active = false,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onTap;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: active ? scheme.primary : scheme.surface.withValues(alpha: 0.5),
+        shape: CircleBorder(
+          side: BorderSide(
+            color: active
+                ? scheme.primary
+                : scheme.primary.withValues(alpha: 0.2),
+          ),
+        ),
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: onTap,
+          child: SizedBox(
+            width: 42,
+            height: 42,
+            child: Icon(
+              icon,
+              size: 20,
+              color: active ? scheme.onPrimary : scheme.onSurface,
             ),
           ),
         ),
