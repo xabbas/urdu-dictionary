@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as path;
 import 'package:sqflite/sqflite.dart';
 
+import 'word_of_day_filter.dart';
+
 class Meaning {
   const Meaning({required this.text, required this.roman});
 
@@ -59,12 +61,30 @@ class DictionaryEntry {
 abstract interface class DictionaryDataSource {
   Future<void> open();
   Future<List<EntrySummary>> search(String query);
+  Future<List<EntrySummary>> getFavorites();
   Future<DictionaryEntry?> getEntry(int id);
   Future<bool> isFavorite(String word);
   Future<void> setFavorite(String word, bool isFavorite);
 }
 
-class DictionaryRepository implements DictionaryDataSource {
+/// Word of the Day and hidden words. Kept apart from [DictionaryDataSource]
+/// so that test fakes of the main interface keep compiling.
+abstract interface class WordOfDayDataSource {
+  /// The same word for the whole calendar day, never a blocked or hidden one.
+  Future<EntrySummary?> getWordOfTheDay(DateTime date);
+  Future<List<String>> getHiddenWords();
+  Future<void> hideWord(String word);
+  Future<void> unhideWord(String word);
+}
+
+/// Bump this whenever a file in assets/dictionary is replaced. While it
+/// matches the installed copy, startup skips reading the databases out of the
+/// asset bundle (several MB each time) and opens the installed files directly.
+const _assetRevision = '1';
+
+class DictionaryRepository
+    implements DictionaryDataSource, WordOfDayDataSource {
+  final _entryCache = <int, DictionaryEntry>{};
   Database? _headwordsDatabase;
   Database? _translationsDatabase;
   Database? _relationsDatabase;
@@ -126,11 +146,22 @@ class DictionaryRepository implements DictionaryDataSource {
       );
       _userDatabase = await openDatabase(
         userDatabasePath,
-        version: 1,
+        version: 2,
         onCreate: (database, version) async {
           await database.execute(
             'CREATE TABLE favorites (word TEXT PRIMARY KEY)',
           );
+          await database.execute(
+            'CREATE TABLE hidden_words (word TEXT PRIMARY KEY)',
+          );
+        },
+        onUpgrade: (database, oldVersion, newVersion) async {
+          if (oldVersion < 2) {
+            await database.execute(
+              'CREATE TABLE IF NOT EXISTS hidden_words '
+              '(word TEXT PRIMARY KEY)',
+            );
+          }
         },
       );
     } catch (_) {
@@ -149,6 +180,16 @@ class DictionaryRepository implements DictionaryDataSource {
     String assetName,
     String databaseName,
   ) async {
+    final databasePath = path.join(await getDatabasesPath(), databaseName);
+    final databaseFile = File(databasePath);
+    final revisionFile = File('$databasePath.rev');
+
+    if (await databaseFile.exists() &&
+        await revisionFile.exists() &&
+        (await revisionFile.readAsString()).trim() == _assetRevision) {
+      return openDatabase(databasePath, readOnly: true);
+    }
+
     final asset = await rootBundle.load(assetName);
     final bytes = asset.buffer.asUint8List(
       asset.offsetInBytes,
@@ -161,8 +202,6 @@ class DictionaryRepository implements DictionaryDataSource {
     }
     final assetVersion = ByteData.sublistView(bytes).getUint32(60, Endian.big);
 
-    final databasePath = path.join(await getDatabasesPath(), databaseName);
-    final databaseFile = File(databasePath);
     await databaseFile.parent.create(recursive: true);
 
     var installAsset = !await databaseFile.exists();
@@ -191,6 +230,7 @@ class DictionaryRepository implements DictionaryDataSource {
       }
     }
 
+    await revisionFile.writeAsString(_assetRevision, flush: true);
     return openDatabase(databasePath, readOnly: true);
   }
 
@@ -217,6 +257,28 @@ class DictionaryRepository implements DictionaryDataSource {
       return urduPrefixResults;
     }
     return _queryMeanings('%$escapedTerm%');
+  }
+
+  @override
+  Future<List<EntrySummary>> getFavorites() async {
+    await open();
+    final favorites = await _userData.query(
+      'favorites',
+      columns: ['word'],
+      orderBy: 'word COLLATE NOCASE',
+    );
+    final entries = <EntrySummary>[];
+    for (final favorite in favorites) {
+      final rows = await _headwords.query(
+        'entries',
+        columns: ['id', 'word'],
+        where: 'word = ? COLLATE NOCASE',
+        whereArgs: [favorite['word']],
+        limit: 1,
+      );
+      entries.addAll(await _summariesForEntries(rows));
+    }
+    return entries;
   }
 
   Future<List<EntrySummary>> _queryEnglish(
@@ -316,6 +378,9 @@ class DictionaryRepository implements DictionaryDataSource {
 
   @override
   Future<DictionaryEntry?> getEntry(int id) async {
+    final cached = _entryCache[id];
+    if (cached != null) return cached;
+
     await open();
     final rows = await _headwords.query(
       'entries',
@@ -327,20 +392,24 @@ class DictionaryRepository implements DictionaryDataSource {
     if (rows.isEmpty) return null;
 
     final row = rows.first;
-    final meanings = await _translations.query(
-      'meanings',
-      columns: ['text', 'roman'],
-      where: 'entry_id = ?',
-      whereArgs: [id],
-      orderBy: 'id',
-    );
-    final relations = await _relations.query(
-      'relations',
-      columns: ['relation_type', 'word'],
-      where: 'entry_id = ?',
-      whereArgs: [id],
-      orderBy: 'id',
-    );
+    final lookups = await Future.wait([
+      _translations.query(
+        'meanings',
+        columns: ['text', 'roman'],
+        where: 'entry_id = ?',
+        whereArgs: [id],
+        orderBy: 'id',
+      ),
+      _relations.query(
+        'relations',
+        columns: ['relation_type', 'word'],
+        where: 'entry_id = ?',
+        whereArgs: [id],
+        orderBy: 'id',
+      ),
+    ]);
+    final meanings = lookups[0];
+    final relations = lookups[1];
     final wordsByType = <String, List<String>>{};
     for (final relation in relations) {
       wordsByType
@@ -348,7 +417,7 @@ class DictionaryRepository implements DictionaryDataSource {
           .add(relation['word']! as String);
     }
 
-    return DictionaryEntry(
+    final entry = DictionaryEntry(
       id: row['id']! as int,
       word: row['word']! as String,
       partOfSpeech: row['part_of_speech']! as String,
@@ -365,6 +434,105 @@ class DictionaryRepository implements DictionaryDataSource {
             ),
           )
           .toList(growable: false),
+    );
+    if (_entryCache.length >= 64) {
+      _entryCache.remove(_entryCache.keys.first);
+    }
+    _entryCache[id] = entry;
+    return entry;
+  }
+
+  // Plain lowercase words of a sensible length that have a definition.
+  static const _wordOfDayFilter =
+      "lower(trim(definition)) != 'not defined' "
+      'AND length(trim(definition)) > 0 '
+      'AND length(word) BETWEEN 4 AND 12 '
+      "AND word NOT GLOB '*[^a-z]*'";
+
+  @override
+  Future<EntrySummary?> getWordOfTheDay(DateTime date) async {
+    await open();
+    final hidden = (await getHiddenWords())
+        .map((word) => word.toLowerCase())
+        .toSet();
+
+    final total =
+        Sqflite.firstIntValue(
+          await _headwords.rawQuery(
+            'SELECT COUNT(*) FROM entries WHERE $_wordOfDayFilter',
+          ),
+        ) ??
+        0;
+    if (total == 0) return null;
+
+    final daySeed =
+        DateTime.utc(date.year, date.month, date.day).millisecondsSinceEpoch ~/
+        Duration.millisecondsPerDay;
+
+    // First pass prefers rich entries (they have synonyms or related words);
+    // the second pass accepts anything with an Urdu meaning.
+    for (final requireRelations in [true, false]) {
+      var index = (daySeed * 2654435761) % total;
+      for (var attempt = 0; attempt < 80; attempt++) {
+        final rows = await _headwords.rawQuery(
+          'SELECT id, word FROM entries WHERE $_wordOfDayFilter '
+          'ORDER BY id LIMIT 1 OFFSET ?',
+          [index],
+        );
+        index = (index + 7919) % total;
+        if (rows.isEmpty) continue;
+
+        final word = rows.first['word']! as String;
+        if (!isWordOfDayAllowed(word) || hidden.contains(word.toLowerCase())) {
+          continue;
+        }
+
+        final summaries = await _summariesForEntries(rows);
+        if (summaries.isEmpty || summaries.first.firstMeaning == null) {
+          continue;
+        }
+        if (requireRelations) {
+          final related = await _relations.query(
+            'relations',
+            columns: ['id'],
+            where: 'entry_id = ?',
+            whereArgs: [summaries.first.id],
+            limit: 1,
+          );
+          if (related.isEmpty) continue;
+        }
+        return summaries.first;
+      }
+    }
+    return null;
+  }
+
+  @override
+  Future<List<String>> getHiddenWords() async {
+    await open();
+    final rows = await _userData.query(
+      'hidden_words',
+      columns: ['word'],
+      orderBy: 'word COLLATE NOCASE',
+    );
+    return [for (final row in rows) row['word']! as String];
+  }
+
+  @override
+  Future<void> hideWord(String word) async {
+    await open();
+    await _userData.insert('hidden_words', {
+      'word': word,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  @override
+  Future<void> unhideWord(String word) async {
+    await open();
+    await _userData.delete(
+      'hidden_words',
+      where: 'word = ?',
+      whereArgs: [word],
     );
   }
 

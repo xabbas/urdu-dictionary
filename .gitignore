@@ -16,6 +16,7 @@ __pycache__/
 .build/
 .buildlog/
 .svn/
+.kotlin
 .swiftpm/
 migrate_working_dir/
 

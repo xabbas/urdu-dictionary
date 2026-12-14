@@ -25,6 +25,11 @@ class _FakeDictionary implements DictionaryDataSource {
   Future<void> open() async {}
 
   @override
+  Future<List<EntrySummary>> getFavorites() async => _isFavorite
+      ? const [EntrySummary(id: 1, word: 'more', firstMeaning: 'زیادہ')]
+      : const [];
+
+  @override
   Future<List<EntrySummary>> search(String query) async {
     final normalized = query.toLowerCase();
     if ('more'.startsWith(normalized) ||
@@ -54,13 +59,14 @@ void main() {
     await tester.pumpWidget(LafzApp(repository: _FakeDictionary()));
     await tester.pumpAndSettle();
 
-    expect(find.text('Find the right word'), findsOneWidget);
+    expect(find.text('Lafz'), findsWidgets);
+    expect(find.text('A few words to start'), findsNothing);
 
     await tester.enterText(
       find.byKey(const ValueKey('dictionary-search')),
       'more',
     );
-    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump();
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('entry-result-1')), findsOneWidget);
 
@@ -79,5 +85,25 @@ void main() {
 
     expect(find.text('مزید'), findsOneWidget);
     expect(find.text('adj. A greater quantity.'), findsOneWidget);
+  });
+
+  testWidgets('related-word chips open details without changing search', (
+    tester,
+  ) async {
+    await tester.pumpWidget(LafzApp(repository: _FakeDictionary()));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('dictionary-search')),
+      'more',
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('entry-result-1')));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('extra'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('English definition'), findsOneWidget);
+    expect(find.byKey(const ValueKey('dictionary-search')), findsNothing);
   });
 }

@@ -2,88 +2,87 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'app_style.dart';
 import 'data/dictionary_repository.dart';
-
-const _seedColor = Color(0xFF176B63);
-const _pageBackground = Color(0xFFF7F7F2);
+import 'menu_page.dart';
+import 'word_detail_page.dart';
 
 void main() {
-  runApp(LafzApp(repository: DictionaryRepository()));
+  WidgetsFlutterBinding.ensureInitialized();
+  final repository = DictionaryRepository();
+  // Start opening the databases while the first frame is being built.
+  unawaited(repository.open().then<void>((_) {}, onError: (Object _) {}));
+  runApp(LafzApp(repository: repository));
 }
 
-class LafzApp extends StatelessWidget {
+class LafzApp extends StatefulWidget {
   const LafzApp({super.key, required this.repository});
 
   final DictionaryDataSource repository;
+
+  @override
+  State<LafzApp> createState() => _LafzAppState();
+}
+
+class _LafzAppState extends State<LafzApp> {
+  ThemeMode _themeMode = ThemeMode.system;
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Lafz',
       debugShowCheckedModeBanner: false,
-      themeMode: ThemeMode.system,
-      theme: _buildTheme(Brightness.light),
-      darkTheme: _buildTheme(Brightness.dark),
-      home: DictionaryHomePage(repository: repository),
-    );
-  }
-
-  ThemeData _buildTheme(Brightness brightness) {
-    final isLight = brightness == Brightness.light;
-    final scheme = ColorScheme.fromSeed(
-      seedColor: _seedColor,
-      brightness: brightness,
-    );
-    return ThemeData(
-      useMaterial3: true,
-      colorScheme: scheme,
-      scaffoldBackgroundColor: isLight
-          ? _pageBackground
-          : const Color(0xFF121A18),
-      appBarTheme: AppBarTheme(
-        backgroundColor: isLight ? _pageBackground : const Color(0xFF121A18),
-        foregroundColor: scheme.onSurface,
-        surfaceTintColor: Colors.transparent,
-      ),
-      inputDecorationTheme: InputDecorationTheme(
-        filled: true,
-        fillColor: scheme.surface,
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(18),
-          borderSide: BorderSide(color: scheme.outlineVariant),
-        ),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(18),
-          borderSide: BorderSide(color: scheme.outlineVariant),
-        ),
-        focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(18),
-          borderSide: BorderSide(color: scheme.primary, width: 2),
-        ),
+      themeMode: _themeMode,
+      theme: lafzTheme(Brightness.light),
+      darkTheme: lafzTheme(Brightness.dark),
+      home: DictionaryHomePage(
+        repository: widget.repository,
+        themeMode: _themeMode,
+        onThemeModeChanged: (mode) => setState(() => _themeMode = mode),
       ),
     );
   }
 }
 
 class DictionaryHomePage extends StatefulWidget {
-  const DictionaryHomePage({super.key, required this.repository});
+  const DictionaryHomePage({
+    super.key,
+    required this.repository,
+    required this.themeMode,
+    required this.onThemeModeChanged,
+  });
 
   final DictionaryDataSource repository;
+  final ThemeMode themeMode;
+  final ValueChanged<ThemeMode> onThemeModeChanged;
 
   @override
   State<DictionaryHomePage> createState() => _DictionaryHomePageState();
+}
+
+class _WordOfDay {
+  const _WordOfDay(this.summary, this.entry);
+
+  final EntrySummary summary;
+  final DictionaryEntry entry;
 }
 
 class _DictionaryHomePageState extends State<DictionaryHomePage> {
   final _searchController = TextEditingController();
   final _searchFocus = FocusNode();
 
-  Timer? _debounce;
   List<EntrySummary> _results = const [];
+  List<EntrySummary> _saved = const [];
+  final List<EntrySummary> _recent = [];
+  _WordOfDay? _wordOfDay;
+  Timer? _debounce;
+  Timer? _exitTimer;
+  bool _exitArmed = false;
   String? _databaseError;
   String? _searchError;
   bool _isReady = false;
   bool _isSearching = false;
+  bool _wordOfDayDone = false;
 
   @override
   void initState() {
@@ -94,6 +93,7 @@ class _DictionaryHomePageState extends State<DictionaryHomePage> {
   @override
   void dispose() {
     _debounce?.cancel();
+    _exitTimer?.cancel();
     _searchController.dispose();
     _searchFocus.dispose();
     super.dispose();
@@ -105,6 +105,8 @@ class _DictionaryHomePageState extends State<DictionaryHomePage> {
       await widget.repository.open();
       if (!mounted) return;
       setState(() => _isReady = true);
+      unawaited(_refreshSaved());
+      unawaited(_loadWordOfTheDay());
       if (_searchController.text.trim().isNotEmpty) {
         await _search(_searchController.text);
       }
@@ -123,18 +125,93 @@ class _DictionaryHomePageState extends State<DictionaryHomePage> {
     }
   }
 
+  Future<void> _refreshSaved() async {
+    try {
+      final saved = await widget.repository.getFavorites();
+      if (!mounted) return;
+      setState(() => _saved = saved);
+    } on Exception {
+      // The saved preview is optional; the Saved words page reports errors.
+    }
+  }
+
+  Future<void> _loadWordOfTheDay() async {
+    final source = widget.repository;
+    if (source is! WordOfDayDataSource) {
+      if (mounted) setState(() => _wordOfDayDone = true);
+      return;
+    }
+    try {
+      final summary = await source.getWordOfTheDay(DateTime.now());
+      final entry = summary == null
+          ? null
+          : await widget.repository.getEntry(summary.id);
+      if (!mounted) return;
+      setState(() {
+        if (summary != null && entry != null) {
+          _wordOfDay = _WordOfDay(summary, entry);
+        }
+        _wordOfDayDone = true;
+      });
+    } on Exception {
+      if (mounted) setState(() => _wordOfDayDone = true);
+    }
+  }
+
+  Future<void> _hideWordOfTheDay() async {
+    final current = _wordOfDay;
+    final source = widget.repository;
+    if (current == null || source is! WordOfDayDataSource) return;
+
+    final word = current.entry.word;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await source.hideWord(word);
+    } on Exception catch (error) {
+      messenger.showSnackBar(
+        SnackBar(content: Text('Could not hide “$word”: $error')),
+      );
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _wordOfDay = null;
+      _wordOfDayDone = false;
+    });
+    unawaited(_loadWordOfTheDay());
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text('“$word” will not be shown again'),
+          action: SnackBarAction(
+            label: 'Undo',
+            onPressed: () async {
+              await source.unhideWord(word);
+              if (!mounted) return;
+              setState(() {
+                _wordOfDay = null;
+                _wordOfDayDone = false;
+              });
+              unawaited(_loadWordOfTheDay());
+            },
+          ),
+        ),
+      );
+  }
+
   void _onQueryChanged(String value) {
+    final term = value.trim();
     _debounce?.cancel();
     setState(() {
       _searchError = null;
       _results = const [];
-      _isSearching = value.trim().isNotEmpty && _isReady;
+      _isSearching = term.isNotEmpty && _isReady;
     });
 
-    final term = value.trim();
     if (term.isEmpty || !_isReady) return;
     _debounce = Timer(
-      const Duration(milliseconds: 220),
+      const Duration(milliseconds: 140),
       () => unawaited(_search(term)),
     );
   }
@@ -143,10 +220,7 @@ class _DictionaryHomePageState extends State<DictionaryHomePage> {
     final term = value.trim();
     if (term.isEmpty || !_isReady) return;
 
-    setState(() {
-      _isSearching = true;
-      _searchError = null;
-    });
+    setState(() => _searchError = null);
     try {
       final results = await widget.repository.search(term);
       if (!mounted || _searchController.text.trim() != term) return;
@@ -164,29 +238,108 @@ class _DictionaryHomePageState extends State<DictionaryHomePage> {
     }
   }
 
-  void _chooseWord(String word) {
-    _searchFocus.unfocus();
-    _searchController.value = TextEditingValue(
-      text: word,
-      selection: TextSelection.collapsed(offset: word.length),
-    );
-    _onQueryChanged(word);
+  Future<void> _openEntry(EntrySummary result) {
+    return _pushEntry(result);
   }
 
-  Future<void> _openEntry(EntrySummary result) {
+  void _recordVisit(EntrySummary result) {
+    if (!mounted) return;
+    setState(() {
+      _recent.removeWhere((entry) => entry.id == result.id);
+      _recent.insert(0, result);
+      if (_recent.length > 8) _recent.removeLast();
+    });
+  }
+
+  Future<void> _pushEntry(EntrySummary result) async {
     _searchFocus.unfocus();
-    return Navigator.of(context).push(
-      MaterialPageRoute<void>(
+    _recordVisit(result);
+    await Navigator.of(context).push(
+      LafzRoute<void>(
         builder: (_) => WordDetailPage(
           repository: widget.repository,
-          entryId: result.id,
-          onRelatedWord: (word) {
-            Navigator.of(context).pop();
-            _chooseWord(word);
-          },
+          summary: result,
+          onVisit: _recordVisit,
         ),
       ),
     );
+    if (mounted) unawaited(_refreshSaved());
+  }
+
+  void _openSavedWords() {
+    unawaited(
+      Navigator.of(context).push(
+        LafzRoute<void>(
+          builder: (_) => SavedWordsPage(
+            repository: widget.repository,
+            initialEntries: _saved,
+            onOpenEntry: _openEntry,
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openHiddenWords() {
+    final source = widget.repository;
+    if (source is! WordOfDayDataSource) return;
+    unawaited(
+      Navigator.of(context).push(
+        LafzRoute<void>(builder: (_) => HiddenWordsPage(source: source)),
+      ),
+    );
+  }
+
+  void _openMenu() {
+    _searchFocus.unfocus();
+    unawaited(
+      Navigator.of(context)
+          .push(
+            LafzRoute<void>(
+              builder: (_) => MenuPage(
+                themeMode: widget.themeMode,
+                onThemeModeChanged: widget.onThemeModeChanged,
+                onOpenSavedWords: _openSavedWords,
+                onOpenHiddenWords: widget.repository is WordOfDayDataSource
+                    ? _openHiddenWords
+                    : null,
+              ),
+            ),
+          )
+          .then((_) {
+            if (!mounted) return;
+            unawaited(_refreshSaved());
+            unawaited(_loadWordOfTheDay());
+          }),
+    );
+  }
+
+  /// Back on the home screen: first clear the search, then ask for a second
+  /// press before leaving the app.
+  void _onBackPressed() {
+    if (_searchController.text.trim().isNotEmpty) {
+      _searchController.clear();
+      _onQueryChanged('');
+      _searchFocus.unfocus();
+      return;
+    }
+    if (_searchFocus.hasFocus) {
+      _searchFocus.unfocus();
+      return;
+    }
+    setState(() => _exitArmed = true);
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(
+          content: Text('Press back again to exit'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+    _exitTimer?.cancel();
+    _exitTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _exitArmed = false);
+    });
   }
 
   @override
@@ -194,197 +347,760 @@ class _DictionaryHomePageState extends State<DictionaryHomePage> {
     final theme = Theme.of(context);
     final query = _searchController.text.trim();
 
-    return Scaffold(
-      appBar: AppBar(
-        titleSpacing: 20,
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Lafz',
-              style: theme.textTheme.titleLarge?.copyWith(
-                fontWeight: FontWeight.w700,
+    return PopScope(
+      canPop: _exitArmed && query.isEmpty,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _onBackPressed();
+      },
+      child: Scaffold(
+        body: SafeArea(
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 680),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 22),
+                child: _buildBody(theme, query),
               ),
             ),
-            Text(
-              'English · اردو',
-              style: theme.textTheme.labelMedium?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            ),
-          ],
-        ),
-      ),
-      body: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 760),
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
-            children: [
-              const SizedBox(height: 8),
-              Text(
-                'Find the right word',
-                style: theme.textTheme.headlineMedium?.copyWith(
-                  color: theme.colorScheme.onSurface,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                'Search in English, Urdu, or Roman Urdu',
-                style: theme.textTheme.bodyLarge?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(height: 20),
-              TextField(
-                key: const ValueKey('dictionary-search'),
-                controller: _searchController,
-                focusNode: _searchFocus,
-                textInputAction: TextInputAction.search,
-                onChanged: _onQueryChanged,
-                onSubmitted: (value) {
-                  _debounce?.cancel();
-                  unawaited(_search(value));
-                },
-                decoration: InputDecoration(
-                  labelText: 'Search words or meanings',
-                  hintText: 'Try “more” or “زیادہ”',
-                  prefixIcon: const Icon(Icons.search),
-                  suffixIcon: query.isEmpty
-                      ? null
-                      : IconButton(
-                          tooltip: 'Clear search',
-                          onPressed: () {
-                            _searchController.clear();
-                            _onQueryChanged('');
-                          },
-                          icon: const Icon(Icons.close),
-                        ),
-                ),
-              ),
-              const SizedBox(height: 20),
-              if (_databaseError != null)
-                _MessageCard(
-                  title: 'Dictionary unavailable',
-                  message: _databaseError!,
-                  actionLabel: 'Try again',
-                  onAction: () => unawaited(_openDictionary()),
-                )
-              else if (!_isReady)
-                const _LoadingIndicator(label: 'Preparing the dictionary')
-              else if (query.isEmpty)
-                _buildWelcome(theme)
-              else if (_searchError != null)
-                _MessageCard(
-                  title: 'Search could not be completed',
-                  message: _searchError!,
-                )
-              else if (_isSearching && _results.isEmpty)
-                const _LoadingIndicator(label: 'Searching')
-              else if (_results.isEmpty)
-                _buildEmptyState(theme, query)
-              else ...[
-                Text(
-                  'Search results',
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                for (final result in _results)
-                  _SearchResultTile(
-                    key: ValueKey('entry-result-${result.id}'),
-                    result: result,
-                    onTap: () => unawaited(_openEntry(result)),
-                  ),
-              ],
-            ],
           ),
         ),
       ),
     );
   }
 
-  Widget _buildWelcome(ThemeData theme) {
-    const starterWords = ['more', 'book', 'light', 'hello'];
+  Widget _buildBody(ThemeData theme, String query) {
+    if (_databaseError != null) {
+      return Center(
+        child: _MessageCard(
+          title: 'Dictionary unavailable',
+          message: _databaseError!,
+          actionLabel: 'Try again',
+          onAction: () => unawaited(_openDictionary()),
+        ),
+      );
+    }
+
+    final searching = query.isNotEmpty;
+    // The search field keeps the same slot in this column in both modes, so
+    // it keeps focus and the keyboard stays up while the page below changes.
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(
-          'A few words to start',
-          style: theme.textTheme.titleMedium?.copyWith(
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 4,
-          children: [
-            for (final word in starterWords)
-              ActionChip(label: Text(word), onPressed: () => _chooseWord(word)),
-          ],
-        ),
-        const SizedBox(height: 16),
-        Card(
-          color: theme.colorScheme.primaryContainer,
-          child: Padding(
-            padding: const EdgeInsets.all(22),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Icon(Icons.swipe, color: theme.colorScheme.primary),
-                const SizedBox(height: 10),
-                Text(
-                  'One word, more than one meaning',
-                  style: theme.textTheme.titleLarge?.copyWith(
-                    color: theme.colorScheme.onPrimaryContainer,
-                    fontWeight: FontWeight.w700,
+        _buildTopBar(theme),
+        searching ? const SizedBox(height: 8) : _buildHeadline(theme),
+        _buildSearchField(theme, query),
+        const SizedBox(height: 14),
+        Expanded(
+          child: !_isReady
+              ? const Center(
+                  child: CircularProgressIndicator(
+                    semanticsLabel: 'Preparing the dictionary',
                   ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  'Swipe through Urdu translations on a word’s detail page. '
-                  'Its English definitions stay in place below.',
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: theme.colorScheme.onPrimaryContainer,
-                  ),
-                ),
-              ],
-            ),
-          ),
+                )
+              : searching
+              ? _buildSearchResults(theme, query)
+              : _buildHome(theme),
         ),
       ],
     );
   }
 
-  Widget _buildEmptyState(ThemeData theme, String query) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          children: [
-            Icon(Icons.search, color: theme.colorScheme.primary, size: 32),
-            const SizedBox(height: 8),
-            Text(
-              'No results for “$query”',
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w600,
-              ),
-              textAlign: TextAlign.center,
+  Widget _buildTopBar(ThemeData theme) {
+    final scheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(top: 14),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Text(
+            'Lafz',
+            style: serifStyle(
+              theme.textTheme.headlineSmall,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.3,
             ),
-            const SizedBox(height: 6),
-            Text(
-              'Check the spelling or try another word',
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
+          ),
+          const SizedBox(width: 8),
+          UrduText(
+            'لفظ',
+            style: theme.textTheme.titleLarge?.copyWith(color: scheme.primary),
+          ),
+          const Spacer(),
+          Semantics(
+            button: true,
+            label: 'Open menu',
+            child: Material(
+              color: scheme.surface,
+              shape: cardShape(scheme, radius: 15),
+              child: InkWell(
+                key: const ValueKey('open-menu'),
+                customBorder: cardShape(scheme, radius: 15),
+                onTap: _openMenu,
+                child: SizedBox(
+                  width: 46,
+                  height: 46,
+                  child: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _bar(scheme.onSurface, 19),
+                        const SizedBox(height: 5),
+                        _bar(scheme.primary, 12),
+                      ],
+                    ),
+                  ),
+                ),
               ),
-              textAlign: TextAlign.center,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _bar(Color color, double width) {
+    return Container(
+      width: width,
+      height: 2.2,
+      decoration: BoxDecoration(
+        color: color,
+        borderRadius: BorderRadius.circular(2),
+      ),
+    );
+  }
+
+  Widget _buildHeadline(ThemeData theme) {
+    final scheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(2, 26, 0, 24),
+      child: Text.rich(
+        TextSpan(
+          children: [
+            TextSpan(
+              text: 'a place for\n',
+              style: serifStyle(
+                theme.textTheme.displaySmall,
+                fontSize: 37,
+                height: 1.12,
+                fontWeight: FontWeight.w300,
+                color: scheme.onSurface,
+              ),
+            ),
+            TextSpan(
+              text: 'every word.',
+              style: serifStyle(
+                theme.textTheme.displaySmall,
+                fontSize: 37,
+                height: 1.12,
+                fontWeight: FontWeight.w700,
+                fontStyle: FontStyle.italic,
+                color: scheme.primary,
+              ),
             ),
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildSearchField(ThemeData theme, String query) {
+    final scheme = theme.colorScheme;
+    return Container(
+      key: const ValueKey('search-shell'),
+      decoration: BoxDecoration(
+        color: scheme.surface,
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: scheme.outlineVariant),
+        boxShadow: [
+          BoxShadow(
+            color: scheme.primary.withValues(alpha: 0.10),
+            blurRadius: 28,
+            offset: const Offset(0, 12),
+          ),
+        ],
+      ),
+      child: TextField(
+        key: const ValueKey('dictionary-search'),
+        controller: _searchController,
+        focusNode: _searchFocus,
+        textInputAction: TextInputAction.search,
+        onChanged: _onQueryChanged,
+        onSubmitted: (value) => unawaited(_search(value)),
+        cursorColor: scheme.primary,
+        style: theme.textTheme.titleMedium?.copyWith(
+          fontWeight: FontWeight.w600,
+        ),
+        decoration: InputDecoration(
+          hintText: 'Search a word',
+          hintStyle: theme.textTheme.titleMedium?.copyWith(
+            color: scheme.onSurfaceVariant,
+            fontWeight: FontWeight.w400,
+          ),
+          filled: false,
+          border: InputBorder.none,
+          enabledBorder: InputBorder.none,
+          focusedBorder: InputBorder.none,
+          contentPadding: const EdgeInsets.symmetric(vertical: 19),
+          prefixIcon: Icon(Icons.search_rounded, color: scheme.primary),
+          suffixIcon: query.isEmpty
+              ? null
+              : IconButton(
+                  tooltip: 'Clear search',
+                  onPressed: () {
+                    _searchController.clear();
+                    _onQueryChanged('');
+                  },
+                  icon: const Icon(Icons.close_rounded),
+                ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHome(ThemeData theme) {
+    final scheme = theme.colorScheme;
+    final wordOfDay = _wordOfDay;
+    return ListView(
+      padding: const EdgeInsets.only(top: 6, bottom: 36),
+      children: [
+        if (wordOfDay != null)
+          _WordOfDayCard(
+            entry: wordOfDay.entry,
+            date: DateTime.now(),
+            onTap: () => unawaited(_openEntry(wordOfDay.summary)),
+            onHide: widget.repository is WordOfDayDataSource
+                ? () => unawaited(_hideWordOfTheDay())
+                : null,
+          )
+        else if (!_wordOfDayDone)
+          Container(
+            height: 250,
+            decoration: ShapeDecoration(
+              color: scheme.surface,
+              shape: cardShape(scheme, radius: 28),
+            ),
+          ),
+        if (_recent.isNotEmpty) ...[
+          const SizedBox(height: 30),
+          const _SectionLabel('Recently viewed'),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final entry in _recent)
+                _WordPill(
+                  label: entry.word,
+                  onTap: () => unawaited(_openEntry(entry)),
+                ),
+            ],
+          ),
+        ],
+        if (_saved.isNotEmpty) ...[
+          const SizedBox(height: 30),
+          _SectionLabel(
+            'Saved',
+            actionLabel: 'See all',
+            onAction: _openSavedWords,
+          ),
+          const SizedBox(height: 10),
+          Material(
+            color: scheme.surface,
+            shape: cardShape(scheme),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              children: [
+                for (final (index, entry) in _saved.take(4).indexed) ...[
+                  if (index > 0)
+                    Divider(
+                      height: 1,
+                      indent: 54,
+                      color: scheme.outlineVariant,
+                    ),
+                  _SearchResultTile(
+                    key: ValueKey('home-saved-${entry.id}'),
+                    result: entry,
+                    onTap: () => unawaited(_openEntry(entry)),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildSearchResults(ThemeData theme, String query) {
+    final scheme = theme.colorScheme;
+    if (_searchError != null) {
+      return Align(
+        alignment: Alignment.topCenter,
+        child: _MessageCard(
+          title: 'Search could not be completed',
+          message: _searchError!,
+        ),
+      );
+    }
+    if (_isSearching) return const SizedBox.shrink();
+    if (_results.isEmpty) return _buildEmptyState(theme, query);
+
+    return Align(
+      alignment: Alignment.topCenter,
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 16),
+        child: Material(
+          color: scheme.surface,
+          shape: cardShape(scheme),
+          clipBehavior: Clip.antiAlias,
+          child: ListView.separated(
+            shrinkWrap: true,
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            itemCount: _results.length,
+            separatorBuilder: (_, __) =>
+                Divider(height: 1, indent: 54, color: scheme.outlineVariant),
+            itemBuilder: (context, index) {
+              final result = _results[index];
+              return _SearchResultTile(
+                key: ValueKey('entry-result-${result.id}'),
+                result: result,
+                query: query,
+                onTap: () => unawaited(_openEntry(result)),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEmptyState(ThemeData theme, String query) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 48),
+      child: Column(
+        children: [
+          Text(
+            'Nothing under “$query” yet',
+            textAlign: TextAlign.center,
+            style: serifStyle(
+              theme.textTheme.titleLarge,
+              fontStyle: FontStyle.italic,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Check the spelling or try another word',
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+const _months = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+];
+const _weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+String? _firstDefinition(String definition) {
+  for (final raw in definition.split('\n')) {
+    final line = raw.trim().replaceFirst(RegExp(r'^\d+\.\s*'), '');
+    if (line.isNotEmpty && line.toLowerCase() != 'not defined') return line;
+  }
+  return null;
+}
+
+class _WordOfDayCard extends StatelessWidget {
+  const _WordOfDayCard({
+    required this.entry,
+    required this.date,
+    required this.onTap,
+    this.onHide,
+  });
+
+  final DictionaryEntry entry;
+  final DateTime date;
+  final VoidCallback onTap;
+  final VoidCallback? onHide;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final ink = scheme.onPrimaryContainer;
+    final meaning = entry.meanings.isEmpty ? null : entry.meanings.first;
+    final definition = _firstDefinition(entry.definition);
+    final subtitle = [
+      entry.partOfSpeech,
+      entry.pronunciation,
+    ].where((value) => value.isNotEmpty).join('  ·  ');
+    final dateLabel =
+        '${_weekdays[date.weekday - 1]} · ${date.day} ${_months[date.month - 1]}';
+
+    final shape = RoundedRectangleBorder(
+      borderRadius: const BorderRadius.only(
+        topLeft: Radius.circular(30),
+        bottomRight: Radius.circular(30),
+        topRight: Radius.circular(8),
+        bottomLeft: Radius.circular(8),
+      ),
+      side: BorderSide(color: scheme.primary.withValues(alpha: 0.22)),
+    );
+
+    Widget rule(double thickness) => Container(
+      height: thickness,
+      color: scheme.primary.withValues(alpha: 0.35),
+    );
+
+    return Semantics(
+      button: true,
+      label: 'Word of the day: ${entry.word}',
+      child: Material(
+        color: Colors.transparent,
+        shape: shape,
+        clipBehavior: Clip.antiAlias,
+        child: Ink(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: isDark
+                  ? const [Color(0xFF3B2C1B), Color(0xFF281E14)]
+                  : const [Color(0xFFF7E8C6), Color(0xFFEDCF99)],
+            ),
+          ),
+          child: InkWell(
+            key: const ValueKey('word-of-the-day'),
+            onTap: onTap,
+            child: Stack(
+              children: [
+                Positioned(
+                  right: -4,
+                  bottom: -46,
+                  child: ExcludeSemantics(
+                    child: Text(
+                      entry.word.isEmpty
+                          ? ''
+                          : entry.word.substring(0, 1).toUpperCase(),
+                      style: serifStyle(
+                        null,
+                        fontSize: 210,
+                        height: 1,
+                        fontWeight: FontWeight.w700,
+                        color: scheme.primary.withValues(alpha: 0.10),
+                      ),
+                    ),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 22, 24, 20),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            width: 7,
+                            height: 7,
+                            decoration: BoxDecoration(
+                              color: scheme.primary,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            'WORD OF THE DAY',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: scheme.primary,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 1.8,
+                            ),
+                          ),
+                          const Spacer(),
+                          Text(
+                            dateLabel,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: ink.withValues(alpha: 0.65),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      rule(1.2),
+                      const SizedBox(height: 3),
+                      rule(0.6),
+                      const SizedBox(height: 18),
+                      Text(
+                        entry.word,
+                        style: serifStyle(
+                          theme.textTheme.displaySmall,
+                          fontSize: 42,
+                          height: 1.05,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.5,
+                          color: ink,
+                        ),
+                      ),
+                      if (subtitle.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          subtitle,
+                          style: serifStyle(
+                            theme.textTheme.bodyLarge,
+                            fontStyle: FontStyle.italic,
+                            color: ink.withValues(alpha: 0.7),
+                          ),
+                        ),
+                      ],
+                      if (meaning != null) ...[
+                        const SizedBox(height: 16),
+                        SizedBox(
+                          width: double.infinity,
+                          child: UrduText(
+                            meaning.text,
+                            maxLines: 2,
+                            textAlign: TextAlign.start,
+                            style: theme.textTheme.headlineSmall?.copyWith(
+                              fontSize: 28,
+                              height: 1.6,
+                              color: scheme.primary,
+                            ),
+                          ),
+                        ),
+                      ],
+                      if (definition != null) ...[
+                        const SizedBox(height: 10),
+                        Text(
+                          definition,
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            height: 1.5,
+                            color: ink.withValues(alpha: 0.86),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 18),
+                      Row(
+                        children: [
+                          Text(
+                            'Read full entry',
+                            style: theme.textTheme.labelLarge?.copyWith(
+                              color: scheme.primary,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Icon(
+                            Icons.arrow_forward_rounded,
+                            size: 18,
+                            color: scheme.primary,
+                          ),
+                          const Spacer(),
+                          if (onHide != null)
+                            IconButton(
+                              tooltip: 'Do not show this word again',
+                              visualDensity: VisualDensity.compact,
+                              onPressed: onHide,
+                              icon: Icon(
+                                Icons.visibility_off_outlined,
+                                size: 20,
+                                color: ink.withValues(alpha: 0.6),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SectionLabel extends StatelessWidget {
+  const _SectionLabel(this.text, {this.actionLabel, this.onAction});
+
+  final String text;
+  final String? actionLabel;
+  final VoidCallback? onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            text.toUpperCase(),
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: scheme.onSurfaceVariant,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 1.6,
+            ),
+          ),
+        ),
+        if (actionLabel != null && onAction != null)
+          GestureDetector(
+            onTap: onAction,
+            behavior: HitTestBehavior.opaque,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Text(
+                actionLabel!,
+                style: theme.textTheme.labelLarge?.copyWith(
+                  color: scheme.primary,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _WordPill extends StatelessWidget {
+  const _WordPill({required this.label, required this.onTap});
+
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Material(
+      color: scheme.surface,
+      shape: StadiumBorder(side: BorderSide(color: scheme.outlineVariant)),
+      child: InkWell(
+        customBorder: const StadiumBorder(),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+          child: Text(label, style: serifStyle(theme.textTheme.bodyLarge)),
+        ),
+      ),
+    );
+  }
+}
+
+class SavedWordsPage extends StatefulWidget {
+  const SavedWordsPage({
+    super.key,
+    required this.repository,
+    required this.onOpenEntry,
+    this.initialEntries,
+  });
+
+  final DictionaryDataSource repository;
+  final Future<void> Function(EntrySummary) onOpenEntry;
+
+  /// Already-loaded words, shown instantly while the list refreshes.
+  final List<EntrySummary>? initialEntries;
+
+  @override
+  State<SavedWordsPage> createState() => _SavedWordsPageState();
+}
+
+class _SavedWordsPageState extends State<SavedWordsPage> {
+  List<EntrySummary> _entries = const [];
+  String? _error;
+  bool _isLoading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    final initial = widget.initialEntries;
+    if (initial != null) {
+      _entries = initial;
+      _isLoading = false;
+    }
+    unawaited(_loadFavorites());
+  }
+
+  Future<void> _loadFavorites() async {
+    setState(() {
+      _isLoading = _entries.isEmpty && widget.initialEntries == null;
+      _error = null;
+    });
+    try {
+      final entries = await widget.repository.getFavorites();
+      if (!mounted) return;
+      setState(() {
+        _entries = entries;
+        _isLoading = false;
+      });
+    } on Exception catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _error = 'Saved words could not be loaded: $error';
+        _isLoading = false;
+      });
+    }
+  }
+
+  Future<void> _openAndRefresh(EntrySummary entry) async {
+    await widget.onOpenEntry(entry);
+    if (mounted) unawaited(_loadFavorites());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: AppBar(title: const Text('Saved words')),
+      body: _isLoading
+          ? const Center(child: CircularProgressIndicator())
+          : _error != null
+          ? Padding(
+              padding: const EdgeInsets.all(20),
+              child: _MessageCard(
+                title: 'Saved words unavailable',
+                message: _error!,
+                actionLabel: 'Try again',
+                onAction: () => unawaited(_loadFavorites()),
+              ),
+            )
+          : _entries.isEmpty
+          ? Center(
+              child: Text(
+                'Words you bookmark will appear here',
+                style: theme.textTheme.bodyLarge?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+                textAlign: TextAlign.center,
+              ),
+            )
+          : ListView.separated(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              itemCount: _entries.length,
+              separatorBuilder: (_, __) => Divider(
+                height: 1,
+                indent: 54,
+                color: theme.colorScheme.outlineVariant,
+              ),
+              itemBuilder: (context, index) {
+                final entry = _entries[index];
+                return _SearchResultTile(
+                  key: ValueKey('saved-entry-${entry.id}'),
+                  result: entry,
+                  onTap: () => unawaited(_openAndRefresh(entry)),
+                );
+              },
+            ),
     );
   }
 }
@@ -394,535 +1110,75 @@ class _SearchResultTile extends StatelessWidget {
     super.key,
     required this.result,
     required this.onTap,
+    this.query = '',
   });
 
   final EntrySummary result;
   final VoidCallback onTap;
 
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Card(
-      margin: const EdgeInsets.only(bottom: 8),
-      child: ListTile(
-        onTap: onTap,
-        title: Text(
-          result.word,
-          style: theme.textTheme.titleLarge?.copyWith(
-            color: theme.colorScheme.primary,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        subtitle: result.firstMeaning == null
-            ? null
-            : _UrduText(
-                result.firstMeaning!,
-                style: theme.textTheme.bodyLarge,
-                textAlign: TextAlign.start,
-              ),
-        trailing: const Icon(Icons.chevron_right),
-        minVerticalPadding: 14,
-      ),
-    );
-  }
-}
-
-class WordDetailPage extends StatefulWidget {
-  const WordDetailPage({
-    super.key,
-    required this.repository,
-    required this.entryId,
-    required this.onRelatedWord,
-  });
-
-  final DictionaryDataSource repository;
-  final int entryId;
-  final ValueChanged<String> onRelatedWord;
-
-  @override
-  State<WordDetailPage> createState() => _WordDetailPageState();
-}
-
-class _WordDetailPageState extends State<WordDetailPage> {
-  final _pageController = PageController();
-  DictionaryEntry? _entry;
-  String? _error;
-  String? _favoriteError;
-  bool _isLoading = true;
-  bool _isFavorite = false;
-  int _currentPage = 0;
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_loadEntry());
-  }
-
-  @override
-  void dispose() {
-    _pageController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _loadEntry() async {
-    try {
-      final entry = await widget.repository.getEntry(widget.entryId);
-      if (!mounted) return;
-      if (entry == null) {
-        setState(() {
-          _error = 'This word is no longer available';
-          _isLoading = false;
-        });
-        return;
-      }
-      final isFavorite = await widget.repository.isFavorite(entry.word);
-      if (!mounted) return;
-      setState(() {
-        _entry = entry;
-        _isFavorite = isFavorite;
-        _isLoading = false;
-      });
-    } on Exception catch (error) {
-      if (mounted) {
-        setState(() {
-          _error = 'The word could not be opened: $error';
-          _isLoading = false;
-        });
-      }
-    }
-  }
-
-  Future<void> _toggleFavorite() async {
-    final entry = _entry;
-    if (entry == null) return;
-
-    final nextState = !_isFavorite;
-    try {
-      await widget.repository.setFavorite(entry.word, nextState);
-      if (mounted) {
-        setState(() {
-          _isFavorite = nextState;
-          _favoriteError = null;
-        });
-      }
-    } on Exception catch (error) {
-      if (mounted) {
-        setState(() => _favoriteError = 'Bookmark could not be saved: $error');
-      }
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final entry = _entry;
-
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(entry?.word ?? 'Word details'),
-        actions: [
-          IconButton(
-            tooltip: _isFavorite ? 'Remove bookmark' : 'Bookmark word',
-            onPressed: entry == null ? null : _toggleFavorite,
-            icon: Icon(_isFavorite ? Icons.bookmark : Icons.bookmark_border),
-          ),
-        ],
-      ),
-      body: _isLoading
-          ? const Center(child: CircularProgressIndicator())
-          : _error != null
-          ? Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: _MessageCard(
-                  title: 'Word unavailable',
-                  message: _error!,
-                ),
-              ),
-            )
-          : entry == null
-          ? const SizedBox.shrink()
-          : Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 760),
-                child: ListView(
-                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 36),
-                  children: [
-                    _UrduMeaningPager(
-                      entry: entry,
-                      pageController: _pageController,
-                      currentPage: _currentPage,
-                      onPageChanged: (page) =>
-                          setState(() => _currentPage = page),
-                    ),
-                    const SizedBox(height: 22),
-                    Text(
-                      'English definition',
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        color: theme.colorScheme.primary,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      entry.word,
-                      style: theme.textTheme.headlineLarge?.copyWith(
-                        color: theme.colorScheme.onSurface,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    if (entry.partOfSpeech.isNotEmpty ||
-                        entry.pronunciation.isNotEmpty) ...[
-                      const SizedBox(height: 4),
-                      Text(
-                        [
-                          entry.partOfSpeech,
-                          entry.pronunciation,
-                        ].where((value) => value.isNotEmpty).join('  ·  '),
-                        style: theme.textTheme.bodyLarge?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                    const SizedBox(height: 16),
-                    Text(
-                      'Definitions',
-                      style: theme.textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    _DefinitionList(entry.definition),
-                    if (_splitWords(entry.synonyms).isNotEmpty) ...[
-                      const SizedBox(height: 24),
-                      _WordChipSection(
-                        title: 'Synonyms',
-                        words: _splitWords(entry.synonyms),
-                        onWordTap: widget.onRelatedWord,
-                      ),
-                    ],
-                    if (_splitWords(entry.relatedWords).isNotEmpty) ...[
-                      const SizedBox(height: 20),
-                      _WordChipSection(
-                        title: 'Related words',
-                        words: _splitWords(entry.relatedWords)
-                            .take(16)
-                            .toList(),
-                        onWordTap: widget.onRelatedWord,
-                      ),
-                    ],
-                    if (_splitWords(entry.antonyms).isNotEmpty) ...[
-                      const SizedBox(height: 20),
-                      _WordChipSection(
-                        title: 'Antonyms',
-                        words: _splitWords(entry.antonyms),
-                        onWordTap: widget.onRelatedWord,
-                      ),
-                    ],
-                    if (_favoriteError != null) ...[
-                      const SizedBox(height: 12),
-                      Text(
-                        _favoriteError!,
-                        style: TextStyle(color: theme.colorScheme.error),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-    );
-  }
-}
-
-class _UrduMeaningPager extends StatelessWidget {
-  const _UrduMeaningPager({
-    required this.entry,
-    required this.pageController,
-    required this.currentPage,
-    required this.onPageChanged,
-  });
-
-  final DictionaryEntry entry;
-  final PageController pageController;
-  final int currentPage;
-  final ValueChanged<int> onPageChanged;
+  /// The text typed so far. The matching start of the word is set in bold and
+  /// the rest in regular weight; an empty query shows the whole word in bold.
+  final String query;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final meanings = entry.meanings;
+    final word = result.word;
+    final typed = query.trim().toLowerCase();
+    final boldLength = typed.isEmpty
+        ? word.length
+        : (word.toLowerCase().startsWith(typed)
+              ? typed.length.clamp(0, word.length)
+              : 0);
+    final baseStyle = theme.textTheme.titleMedium?.copyWith(
+      color: scheme.onSurface,
+    );
 
-    return Card(
-      key: const ValueKey('urdu-meaning-card'),
-      color: scheme.primaryContainer,
-      clipBehavior: Clip.antiAlias,
+    return InkWell(
+      onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(18, 18, 18, 14),
-        child: Column(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        child: Row(
           children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Urdu meaning',
-                        style: theme.textTheme.labelLarge?.copyWith(
-                          color: scheme.primary,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        entry.word,
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          color: scheme.onPrimaryContainer,
-                        ),
-                      ),
-                    ],
-                  ),
+            Icon(Icons.search_rounded, size: 22, color: scheme.primary),
+            const SizedBox(width: 16),
+            Expanded(
+              flex: 5,
+              child: Text.rich(
+                TextSpan(
+                  children: [
+                    TextSpan(
+                      text: word.substring(0, boldLength),
+                      style: baseStyle?.copyWith(fontWeight: FontWeight.w800),
+                    ),
+                    TextSpan(
+                      text: word.substring(boldLength),
+                      style: baseStyle?.copyWith(fontWeight: FontWeight.w400),
+                    ),
+                  ],
                 ),
-                Text(
-                  meanings.isEmpty
-                      ? '0 of 0'
-                      : '${currentPage + 1} of ${meanings.length}',
-                  semanticsLabel: meanings.isEmpty
-                      ? 'No Urdu meanings'
-                      : 'Meaning ${currentPage + 1} of ${meanings.length}',
-                  style: theme.textTheme.labelLarge?.copyWith(
-                    color: scheme.onPrimaryContainer,
-                  ),
-                ),
-              ],
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
-            const SizedBox(height: 10),
-            if (meanings.isEmpty)
-              SizedBox(
-                height: 150,
-                child: Center(
-                  child: Text(
-                    'No Urdu translation is available for this entry',
-                    style: theme.textTheme.bodyLarge?.copyWith(
-                      color: scheme.onPrimaryContainer,
-                    ),
-                    textAlign: TextAlign.center,
+            if (result.firstMeaning != null) ...[
+              const SizedBox(width: 12),
+              Flexible(
+                flex: 4,
+                child: UrduText(
+                  result.firstMeaning!,
+                  maxLines: 1,
+                  textAlign: TextAlign.end,
+                  style: theme.textTheme.bodyLarge?.copyWith(
+                    color: scheme.onSurfaceVariant,
                   ),
                 ),
-              )
-            else
-              SizedBox(
-                height: 166,
-                child: PageView.builder(
-                  key: const ValueKey('meaning-pager'),
-                  controller: pageController,
-                  itemCount: meanings.length,
-                  onPageChanged: onPageChanged,
-                  itemBuilder: (context, index) {
-                    final meaning = meanings[index];
-                    return Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        _UrduText(
-                          meaning.text,
-                          style: theme.textTheme.headlineMedium?.copyWith(
-                            color: scheme.onPrimaryContainer,
-                            fontSize: 30,
-                            height: 1.45,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                        if (meaning.roman.isNotEmpty) ...[
-                          const SizedBox(height: 8),
-                          Text(
-                            meaning.roman,
-                            style: theme.textTheme.bodyMedium?.copyWith(
-                              color: scheme.onPrimaryContainer.withValues(
-                                alpha: 0.78,
-                              ),
-                            ),
-                            textAlign: TextAlign.center,
-                          ),
-                        ],
-                      ],
-                    );
-                  },
-                ),
               ),
-            if (meanings.length > 1)
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  IconButton(
-                    tooltip: 'Previous Urdu meaning',
-                    onPressed: currentPage == 0
-                        ? null
-                        : () => pageController.previousPage(
-                            duration: const Duration(milliseconds: 220),
-                            curve: Curves.easeOut,
-                          ),
-                    icon: const Icon(Icons.chevron_left),
-                  ),
-                  for (var index = 0; index < meanings.length; index++)
-                    Semantics(
-                      label:
-                          'Meaning ${index + 1}'
-                          '${index == currentPage ? ', selected' : ''}',
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 180),
-                        width: index == currentPage ? 18 : 7,
-                        height: 7,
-                        margin: const EdgeInsets.symmetric(horizontal: 3),
-                        decoration: BoxDecoration(
-                          color: index == currentPage
-                              ? scheme.primary
-                              : scheme.onPrimaryContainer.withValues(
-                                  alpha: 0.28,
-                                ),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                      ),
-                    ),
-                  IconButton(
-                    tooltip: 'Next Urdu meaning',
-                    onPressed: currentPage >= meanings.length - 1
-                        ? null
-                        : () => pageController.nextPage(
-                            duration: const Duration(milliseconds: 220),
-                            curve: Curves.easeOut,
-                          ),
-                    icon: const Icon(Icons.chevron_right),
-                  ),
-                ],
-              ),
+            ],
           ],
         ),
       ),
-    );
-  }
-}
-
-class _UrduText extends StatelessWidget {
-  const _UrduText(
-    this.text, {
-    required this.style,
-    this.textAlign = TextAlign.center,
-  });
-
-  final String text;
-  final TextStyle? style;
-  final TextAlign textAlign;
-
-  @override
-  Widget build(BuildContext context) {
-    return Directionality(
-      textDirection: TextDirection.rtl,
-      child: Text(text, style: style, textAlign: textAlign),
-    );
-  }
-}
-
-class _DefinitionList extends StatelessWidget {
-  const _DefinitionList(this.definition);
-
-  final String definition;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final lines = definition
-        .split('\n')
-        .map((line) => line.trim())
-        .where((line) => line.isNotEmpty)
-        .toList();
-
-    if (lines.isEmpty ||
-        lines.every((line) => line.toLowerCase() == 'not defined')) {
-      return Text(
-        'No English definition is available for this entry',
-        style: theme.textTheme.bodyLarge?.copyWith(
-          color: theme.colorScheme.onSurfaceVariant,
-        ),
-      );
-    }
-
-    return Column(
-      children: [
-        for (var index = 0; index < lines.length; index++) ...[
-          if (index > 0) const SizedBox(height: 12),
-          _DefinitionLine(number: index + 1, text: lines[index]),
-        ],
-      ],
-    );
-  }
-}
-
-class _DefinitionLine extends StatelessWidget {
-  const _DefinitionLine({required this.number, required this.text});
-
-  final int number;
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final match = RegExp(r'^(\d+)\.\s*(.*)$').firstMatch(text);
-    final number = match == null ? this.number.toString() : match.group(1)!;
-    final definition = match == null ? text : match.group(2)!;
-
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(right: 10),
-          child: Text(
-            number,
-            style: theme.textTheme.bodyLarge?.copyWith(
-              color: theme.colorScheme.primary,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-        ),
-        Expanded(child: Text(definition, style: theme.textTheme.bodyLarge)),
-      ],
-    );
-  }
-}
-
-class _WordChipSection extends StatelessWidget {
-  const _WordChipSection({
-    required this.title,
-    required this.words,
-    required this.onWordTap,
-  });
-
-  final String title;
-  final List<String> words;
-  final ValueChanged<String> onWordTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          title,
-          style: theme.textTheme.titleMedium?.copyWith(
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 4,
-          children: [
-            for (final word in words)
-              ActionChip(label: Text(word), onPressed: () => onWordTap(word)),
-          ],
-        ),
-      ],
     );
   }
 }
@@ -975,36 +1231,90 @@ class _MessageCard extends StatelessWidget {
   }
 }
 
-class _LoadingIndicator extends StatelessWidget {
-  const _LoadingIndicator({required this.label});
+class HiddenWordsPage extends StatefulWidget {
+  const HiddenWordsPage({super.key, required this.source});
 
-  final String label;
+  final WordOfDayDataSource source;
+
+  @override
+  State<HiddenWordsPage> createState() => _HiddenWordsPageState();
+}
+
+class _HiddenWordsPageState extends State<HiddenWordsPage> {
+  List<String>? _words;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    try {
+      final words = await widget.source.getHiddenWords();
+      if (mounted) setState(() => _words = words);
+    } on Exception {
+      if (mounted) setState(() => _words = const []);
+    }
+  }
+
+  Future<void> _unhide(String word) async {
+    await widget.source.unhideWord(word);
+    if (mounted) unawaited(_load());
+  }
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 24),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          const SizedBox(
-            width: 22,
-            height: 22,
-            child: CircularProgressIndicator(strokeWidth: 2),
-          ),
-          const SizedBox(width: 12),
-          Text(label),
-        ],
-      ),
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final words = _words;
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Hidden words')),
+      body: words == null
+          ? const SizedBox.shrink()
+          : words.isEmpty
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(32),
+                child: Text(
+                  'Words you hide from the Word of the Day will be listed here',
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodyLarge?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            )
+          : ListView.separated(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              itemCount: words.length,
+              separatorBuilder: (_, __) =>
+                  Divider(height: 1, indent: 24, color: scheme.outlineVariant),
+              itemBuilder: (context, index) {
+                final word = words[index];
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 6, 12, 6),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          word,
+                          style: serifStyle(
+                            theme.textTheme.titleLarge,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () => unawaited(_unhide(word)),
+                        child: const Text('Show again'),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
     );
   }
-}
-
-List<String> _splitWords(String value) {
-  return value
-      .split(RegExp(r'[,;]'))
-      .map((word) => word.trim())
-      .where((word) => word.isNotEmpty && word.toLowerCase() != 'not defined')
-      .toSet()
-      .toList();
 }
