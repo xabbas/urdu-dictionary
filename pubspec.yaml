@@ -9,6 +9,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  flutter_tts: ^4.2.0
   material_ui: ^1.13.0
   path: ^1.9.1
   sqflite: ^2.4.6

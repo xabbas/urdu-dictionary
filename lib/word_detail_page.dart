@@ -4,7 +4,9 @@ import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 
 import 'app_style.dart';
+import 'common_widgets.dart';
 import 'data/dictionary_repository.dart';
+import 'pronunciation_service.dart';
 
 /// Shows one word. Following a synonym or related word swaps the content in
 /// place instead of stacking new pages, and the page keeps a short trail of
@@ -34,6 +36,7 @@ class _WordDetailPageState extends State<WordDetailPage> {
   bool _isFavorite = false;
   String? _error;
   int _loadToken = 0;
+  int _meaningIndex = 0;
 
   EntrySummary get _current => _trail.last;
 
@@ -69,6 +72,7 @@ class _WordDetailPageState extends State<WordDetailPage> {
   void _changeTrail(void Function() change) {
     setState(() {
       change();
+      _meaningIndex = 0;
       _entry = null;
       _error = null;
       _isFavorite = false;
@@ -136,9 +140,24 @@ class _WordDetailPageState extends State<WordDetailPage> {
   Future<void> _copy() async {
     final entry = _entry;
     if (entry == null) return;
-    final urdu = entry.meanings.isEmpty ? '' : '\n${entry.meanings.first.text}';
+    final meanings = entry.meanings;
+    final urdu = meanings.isEmpty
+        ? ''
+        : '\n${meanings[_meaningIndex.clamp(0, meanings.length - 1)].text}';
     await Clipboard.setData(ClipboardData(text: '${entry.word}$urdu'));
     if (mounted) _toast('Copied');
+  }
+
+  @override
+  void dispose() {
+    unawaited(PronunciationService.instance.stop());
+    super.dispose();
+  }
+
+  Future<void> _speak() async {
+    final word = _entry?.word ?? _current.word;
+    final ok = await PronunciationService.instance.speak(word);
+    if (!ok && mounted) _toast('Pronunciation is not available on this device');
   }
 
   void _toast(String message) {
@@ -210,7 +229,6 @@ class _WordDetailPageState extends State<WordDetailPage> {
           if (summary.firstMeaning != null)
             Meaning(text: summary.firstMeaning!, roman: ''),
         ];
-    final partOfSpeech = entry?.partOfSpeech ?? '';
     final pronunciation = entry?.pronunciation ?? '';
 
     Widget rule(double thickness) => Container(
@@ -260,7 +278,7 @@ class _WordDetailPageState extends State<WordDetailPage> {
                         const Spacer(),
                       _RoundButton(
                         icon: Icons.content_copy_rounded,
-                        tooltip: 'Copy word',
+                        tooltip: 'Copy word and meaning',
                         onTap: entry == null ? null : _copy,
                       ),
                       const SizedBox(width: 10),
@@ -279,17 +297,6 @@ class _WordDetailPageState extends State<WordDetailPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        if (partOfSpeech.isNotEmpty) ...[
-                          Text(
-                            partOfSpeech.toUpperCase(),
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: scheme.primary,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 1.8,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                        ],
                         FittedBox(
                           fit: BoxFit.scaleDown,
                           alignment: Alignment.centerLeft,
@@ -306,17 +313,25 @@ class _WordDetailPageState extends State<WordDetailPage> {
                             ),
                           ),
                         ),
-                        if (pronunciation.isNotEmpty) ...[
-                          const SizedBox(height: 4),
-                          Text(
-                            pronunciation,
-                            style: serifStyle(
-                              theme.textTheme.titleMedium,
-                              fontStyle: FontStyle.italic,
-                              color: ink.withValues(alpha: 0.7),
-                            ),
-                          ),
-                        ],
+                        const SizedBox(height: 6),
+                        Row(
+                          children: [
+                            if (pronunciation.isNotEmpty) ...[
+                              Flexible(
+                                child: Text(
+                                  pronunciation,
+                                  style: serifStyle(
+                                    theme.textTheme.titleMedium,
+                                    fontStyle: FontStyle.italic,
+                                    color: ink.withValues(alpha: 0.7),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                            ],
+                            SpeakerButton(onTap: _speak),
+                          ],
+                        ),
                         const SizedBox(height: 22),
                         rule(1.2),
                         const SizedBox(height: 3),
@@ -326,6 +341,7 @@ class _WordDetailPageState extends State<WordDetailPage> {
                           key: ValueKey('meanings-${summary.id}-${entry != null}'),
                           meanings: meanings,
                           showEmptyNote: entry != null,
+                          onIndexChanged: (i) => _meaningIndex = i,
                         ),
                       ],
                     ),
@@ -353,7 +369,9 @@ class _WordDetailPageState extends State<WordDetailPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               _Section(
-                title: 'Definition',
+                title: entry.partOfSpeech.trim().isEmpty
+                    ? 'Definition'
+                    : 'Definition · ${entry.partOfSpeech.trim()}',
                 child: _DefinitionList(entry.definition),
               ),
               if (synonyms.isNotEmpty) ...[
@@ -466,32 +484,44 @@ class _RoundButton extends StatelessWidget {
   }
 }
 
-/// Urdu meanings, one at a time. Swipe sideways or tap a dot to change.
+/// Urdu meanings, one at a time, in a tile of fixed height so the page never
+/// jumps when swiping. Swipe sideways or tap a dot to change.
 class _MeaningSwitcher extends StatefulWidget {
   const _MeaningSwitcher({
     super.key,
     required this.meanings,
     required this.showEmptyNote,
+    required this.onIndexChanged,
   });
 
   final List<Meaning> meanings;
   final bool showEmptyNote;
+  final ValueChanged<int> onIndexChanged;
 
   @override
   State<_MeaningSwitcher> createState() => _MeaningSwitcherState();
 }
 
 class _MeaningSwitcherState extends State<_MeaningSwitcher> {
+  static const _tileHeight = 148.0;
+
+  final _controller = PageController();
   int _index = 0;
 
-  void _onDragEnd(DragEndDetails details) {
-    final velocity = details.primaryVelocity ?? 0;
-    final last = widget.meanings.length - 1;
-    if (velocity < -150 && _index < last) {
-      setState(() => _index++);
-    } else if (velocity > 150 && _index > 0) {
-      setState(() => _index--);
-    }
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _goTo(int index) {
+    unawaited(
+      _controller.animateToPage(
+        index,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+      ),
+    );
   }
 
   @override
@@ -511,42 +541,49 @@ class _MeaningSwitcherState extends State<_MeaningSwitcher> {
                 color: ink.withValues(alpha: 0.7),
               ),
             )
-          : const SizedBox(height: 60);
+          : const SizedBox(height: _tileHeight);
     }
 
-    final index = _index.clamp(0, meanings.length - 1);
-    final current = meanings[index];
-
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onHorizontalDragEnd: _onDragEnd,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          AnimatedSize(
-            duration: const Duration(milliseconds: 200),
-            curve: Curves.easeOutCubic,
-            alignment: Alignment.topCenter,
-            child: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 220),
-              child: Column(
-                key: ValueKey(index),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(
+          height: _tileHeight,
+          child: PageView.builder(
+            controller: _controller,
+            itemCount: meanings.length,
+            onPageChanged: (i) {
+              setState(() => _index = i);
+              widget.onIndexChanged(i);
+            },
+            itemBuilder: (context, i) {
+              final meaning = meanings[i];
+              return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  UrduText(
-                    current.text,
-                    textAlign: TextAlign.start,
-                    style: theme.textTheme.headlineMedium?.copyWith(
-                      fontSize: 36,
-                      height: 1.75,
-                      color: ink,
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: UrduText(
+                        meaning.text,
+                        maxLines: 2,
+                        textAlign: TextAlign.start,
+                        style: theme.textTheme.headlineMedium?.copyWith(
+                          fontSize: 34,
+                          height: 1.6,
+                          color: ink,
+                        ),
+                      ),
                     ),
                   ),
-                  if (current.roman.isNotEmpty)
-                    Align(
+                  SizedBox(
+                    height: 24,
+                    child: Align(
                       alignment: Alignment.centerRight,
                       child: Text(
-                        current.roman,
+                        meaning.roman,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: serifStyle(
                           theme.textTheme.bodyLarge,
                           fontStyle: FontStyle.italic,
@@ -554,50 +591,51 @@ class _MeaningSwitcherState extends State<_MeaningSwitcher> {
                         ),
                       ),
                     ),
-                ],
-              ),
-            ),
-          ),
-          if (meanings.length > 1)
-            Padding(
-              padding: const EdgeInsets.only(top: 12),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  Text(
-                    '${index + 1} / ${meanings.length}',
-                    style: theme.textTheme.labelMedium?.copyWith(
-                      color: ink.withValues(alpha: 0.6),
-                    ),
                   ),
-                  const SizedBox(width: 10),
-                  for (var i = 0; i < meanings.length; i++)
-                    GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => setState(() => _index = i),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 3,
-                          vertical: 8,
-                        ),
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 180),
-                          width: i == index ? 20 : 7,
-                          height: 7,
-                          decoration: BoxDecoration(
-                            color: i == index
-                                ? scheme.primary
-                                : ink.withValues(alpha: 0.25),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
+                ],
+              );
+            },
+          ),
+        ),
+        if (meanings.length > 1)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                Text(
+                  '${_index + 1} / ${meanings.length}',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: ink.withValues(alpha: 0.6),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                for (var i = 0; i < meanings.length; i++)
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => _goTo(i),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 3,
+                        vertical: 8,
+                      ),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 180),
+                        width: i == _index ? 20 : 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          color: i == _index
+                              ? scheme.primary
+                              : ink.withValues(alpha: 0.25),
+                          borderRadius: BorderRadius.circular(8),
                         ),
                       ),
                     ),
-                ],
-              ),
+                  ),
+              ],
             ),
-        ],
-      ),
+          ),
+      ],
     );
   }
 }

@@ -6,7 +6,7 @@ const _serifFamily = 'Georgia';
 const _serifFallback = <String>['Noto Serif', 'Times New Roman', 'serif'];
 
 const _paperLight = Color(0xFFF7F2E8);
-const _paperDark = Color(0xFF16110D);
+const _paperDark = Color(0xFF100D0A);
 
 TextStyle serifStyle(
   TextStyle? base, {
@@ -43,7 +43,7 @@ ThemeData lafzTheme(Brightness brightness) {
     seedColor: const Color(0xFF9A6233),
     brightness: brightness,
   ).copyWith(
-    primary: isLight ? const Color(0xFF8C5426) : const Color(0xFFE2B47C),
+    primary: isLight ? const Color(0xFF8C5426) : const Color(0xFFE6AD5C),
     onPrimary: isLight ? Colors.white : const Color(0xFF2A1A0A),
     primaryContainer: isLight
         ? const Color(0xFFF2E2C0)
@@ -51,7 +51,7 @@ ThemeData lafzTheme(Brightness brightness) {
     onPrimaryContainer: isLight
         ? const Color(0xFF3A2410)
         : const Color(0xFFF5E6CB),
-    surface: isLight ? Colors.white : const Color(0xFF211A14),
+    surface: isLight ? Colors.white : const Color(0xFF1B1510),
     onSurface: isLight ? const Color(0xFF2A1C12) : const Color(0xFFF1E8DA),
     onSurfaceVariant: isLight
         ? const Color(0xFF7A6A5C)
@@ -78,7 +78,32 @@ ThemeData lafzTheme(Brightness brightness) {
         color: scheme.onSurface,
       ),
     ),
+    navigationBarTheme: NavigationBarThemeData(
+      height: 68,
+      elevation: 0,
+      backgroundColor: isLight ? _paperLight : _paperDark,
+      surfaceTintColor: Colors.transparent,
+      indicatorColor: scheme.onSurface.withValues(alpha: 0.10),
+      indicatorShape: const StadiumBorder(),
+      labelTextStyle: WidgetStateProperty.resolveWith((states) {
+        final selected = states.contains(WidgetState.selected);
+        return TextStyle(
+          fontSize: 12,
+          fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+          color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
+        );
+      }),
+      iconTheme: WidgetStateProperty.resolveWith((states) {
+        final selected = states.contains(WidgetState.selected);
+        return IconThemeData(
+          size: 25,
+          color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
+        );
+      }),
+    ),
     chipTheme: ChipThemeData(
+      selectedColor: scheme.primaryContainer,
+      showCheckmark: false,
       backgroundColor: scheme.surface,
       side: BorderSide(color: scheme.outlineVariant),
       shape: const StadiumBorder(),

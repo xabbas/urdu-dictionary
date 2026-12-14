@@ -77,13 +77,35 @@ abstract interface class WordOfDayDataSource {
   Future<void> unhideWord(String word);
 }
 
+/// Browsing, random picks and the persistent "recent words" list.
+abstract interface class ExploreDataSource {
+  Future<List<EntrySummary>> getRandomWords(int count);
+
+  /// A few words that stay the same for the whole calendar day.
+  Future<List<EntrySummary>> getDailyPicks(DateTime date, int count);
+
+  /// Alphabetical listing, optionally by first letter, part of speech, or
+  /// multi-word entries only.
+  Future<List<EntrySummary>> browse({
+    String? letter,
+    String? partOfSpeech,
+    bool phrasesOnly = false,
+    int limit = 60,
+    int offset = 0,
+  });
+
+  Future<List<EntrySummary>> getRecents();
+  Future<void> recordRecent(String word);
+  Future<void> clearRecents();
+}
+
 /// Bump this whenever a file in assets/dictionary is replaced. While it
 /// matches the installed copy, startup skips reading the databases out of the
 /// asset bundle (several MB each time) and opens the installed files directly.
 const _assetRevision = '1';
 
 class DictionaryRepository
-    implements DictionaryDataSource, WordOfDayDataSource {
+    implements DictionaryDataSource, WordOfDayDataSource, ExploreDataSource {
   final _entryCache = <int, DictionaryEntry>{};
   Database? _headwordsDatabase;
   Database? _translationsDatabase;
@@ -146,7 +168,7 @@ class DictionaryRepository
       );
       _userDatabase = await openDatabase(
         userDatabasePath,
-        version: 2,
+        version: 3,
         onCreate: (database, version) async {
           await database.execute(
             'CREATE TABLE favorites (word TEXT PRIMARY KEY)',
@@ -154,12 +176,22 @@ class DictionaryRepository
           await database.execute(
             'CREATE TABLE hidden_words (word TEXT PRIMARY KEY)',
           );
+          await database.execute(
+            'CREATE TABLE recents '
+            '(word TEXT PRIMARY KEY, visited_at INTEGER NOT NULL)',
+          );
         },
         onUpgrade: (database, oldVersion, newVersion) async {
           if (oldVersion < 2) {
             await database.execute(
               'CREATE TABLE IF NOT EXISTS hidden_words '
               '(word TEXT PRIMARY KEY)',
+            );
+          }
+          if (oldVersion < 3) {
+            await database.execute(
+              'CREATE TABLE IF NOT EXISTS recents '
+              '(word TEXT PRIMARY KEY, visited_at INTEGER NOT NULL)',
             );
           }
         },
@@ -559,6 +591,151 @@ class DictionaryRepository
     } else {
       await _userData.delete('favorites', where: 'word = ?', whereArgs: [word]);
     }
+  }
+
+
+  // ---- Browse, random picks and recent words ----
+
+  static const _recentLimit = 50;
+
+  @override
+  Future<void> recordRecent(String word) async {
+    await open();
+    await _userData.insert('recents', {
+      'word': word,
+      'visited_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    await _userData.rawDelete(
+      'DELETE FROM recents WHERE word NOT IN '
+      '(SELECT word FROM recents ORDER BY visited_at DESC LIMIT $_recentLimit)',
+    );
+  }
+
+  @override
+  Future<List<EntrySummary>> getRecents() async {
+    await open();
+    final rows = await _userData.query(
+      'recents',
+      columns: ['word'],
+      orderBy: 'visited_at DESC',
+      limit: _recentLimit,
+    );
+    final entries = <Map<String, Object?>>[];
+    for (final row in rows) {
+      final found = await _headwords.query(
+        'entries',
+        columns: ['id', 'word'],
+        where: 'word = ?',
+        whereArgs: [row['word']],
+        limit: 1,
+      );
+      if (found.isNotEmpty) entries.add(found.first);
+    }
+    return _summariesForEntries(entries);
+  }
+
+  @override
+  Future<void> clearRecents() async {
+    await open();
+    await _userData.delete('recents');
+  }
+
+  @override
+  Future<List<EntrySummary>> browse({
+    String? letter,
+    String? partOfSpeech,
+    bool phrasesOnly = false,
+    int limit = 60,
+    int offset = 0,
+  }) async {
+    await open();
+    final where = <String>['length(trim(word)) > 0'];
+    final args = <Object?>[];
+    if (letter != null && letter.isNotEmpty) {
+      where.add(r"word LIKE ? ESCAPE '\'");
+      args.add('${_escapeLike(letter)}%');
+    }
+    if (partOfSpeech != null && partOfSpeech.isNotEmpty) {
+      where.add(r"lower(part_of_speech) LIKE ? ESCAPE '\'");
+      args.add('${_escapeLike(partOfSpeech.toLowerCase())}%');
+    }
+    if (phrasesOnly) where.add("instr(trim(word), ' ') > 0");
+
+    final rows = await _headwords.query(
+      'entries',
+      columns: ['id', 'word'],
+      where: where.join(' AND '),
+      whereArgs: args,
+      orderBy: 'word COLLATE NOCASE',
+      limit: limit,
+      offset: offset,
+    );
+    return _summariesForEntries(rows);
+  }
+
+  @override
+  Future<List<EntrySummary>> getRandomWords(int count) async {
+    await open();
+    final hidden = (await getHiddenWords())
+        .map((word) => word.toLowerCase())
+        .toSet();
+    final rows = await _headwords.rawQuery(
+      'SELECT id, word FROM entries WHERE $_wordOfDayFilter '
+      'ORDER BY RANDOM() LIMIT ?',
+      [count * 6],
+    );
+    final allowed = [
+      for (final row in rows)
+        if (isWordOfDayAllowed(row['word']! as String) &&
+            !hidden.contains((row['word']! as String).toLowerCase()))
+          row,
+    ];
+    final summaries = await _summariesForEntries(allowed);
+    return summaries
+        .where((summary) => summary.firstMeaning != null)
+        .take(count)
+        .toList();
+  }
+
+  @override
+  Future<List<EntrySummary>> getDailyPicks(DateTime date, int count) async {
+    await open();
+    final hidden = (await getHiddenWords())
+        .map((word) => word.toLowerCase())
+        .toSet();
+    final total =
+        Sqflite.firstIntValue(
+          await _headwords.rawQuery(
+            'SELECT COUNT(*) FROM entries WHERE $_wordOfDayFilter',
+          ),
+        ) ??
+        0;
+    if (total == 0) return const [];
+
+    final daySeed =
+        DateTime.utc(date.year, date.month, date.day).millisecondsSinceEpoch ~/
+        Duration.millisecondsPerDay;
+    var index = (daySeed * 40503 + 17) % total;
+    final picked = <Map<String, Object?>>[];
+    final seen = <int>{};
+    for (var attempt = 0; attempt < count * 12 && picked.length < count; attempt++) {
+      final rows = await _headwords.rawQuery(
+        'SELECT id, word FROM entries WHERE $_wordOfDayFilter '
+        'ORDER BY id LIMIT 1 OFFSET ?',
+        [index],
+      );
+      index = (index + 104729) % total;
+      if (rows.isEmpty) continue;
+      final word = rows.first['word']! as String;
+      if (!isWordOfDayAllowed(word) ||
+          hidden.contains(word.toLowerCase()) ||
+          !seen.add(rows.first['id']! as int)) {
+        continue;
+      }
+      picked.add(rows.first);
+    }
+    final summaries = await _summariesForEntries(picked);
+    return summaries.where((summary) => summary.firstMeaning != null).toList();
   }
 
   String _escapeLike(String value) => value
