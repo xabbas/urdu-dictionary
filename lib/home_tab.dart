@@ -12,10 +12,14 @@ class HomeTab extends StatefulWidget {
     super.key,
     required this.repository,
     required this.onOpenEntry,
+    this.initialHome,
   });
 
   final DictionaryDataSource repository;
   final OpenEntry onOpenEntry;
+
+  /// Today's content, already loaded before the first frame.
+  final HomeSnapshot? initialHome;
 
   @override
   State<HomeTab> createState() => HomeTabState();
@@ -50,6 +54,11 @@ class HomeTabState extends State<HomeTab> {
         : null;
   }
 
+  HomeDataSource? get _homeSource {
+    final repository = widget.repository;
+    return repository is HomeDataSource ? repository as HomeDataSource : null;
+  }
+
   ExploreDataSource? get _explore {
     final repository = widget.repository;
     return repository is ExploreDataSource
@@ -60,6 +69,12 @@ class HomeTabState extends State<HomeTab> {
   @override
   void initState() {
     super.initState();
+    final initial = widget.initialHome;
+    if (initial != null) {
+      _applySnapshot(initial);
+      _isReady = true;
+      _wordOfDayDone = true;
+    }
     unawaited(_openDictionary());
   }
 
@@ -75,7 +90,7 @@ class HomeTabState extends State<HomeTab> {
   void refresh() {
     if (!_isReady) return;
     unawaited(_refreshSaved());
-    unawaited(_loadWordOfTheDay());
+    unawaited(_loadHome());
   }
 
   /// Back button: clear the search first. Returns true if it did something.
@@ -100,8 +115,7 @@ class HomeTabState extends State<HomeTab> {
       if (!mounted) return;
       setState(() => _isReady = true);
       unawaited(_refreshSaved());
-      unawaited(_loadWordOfTheDay());
-      unawaited(_loadPicks());
+      if (_wordOfDay == null) unawaited(_loadHome());
       if (_searchController.text.trim().isNotEmpty) {
         await _search(_searchController.text);
       }
@@ -127,6 +141,35 @@ class HomeTabState extends State<HomeTab> {
       setState(() => _saved = saved);
     } on Exception {
       // The saved list page reports its own errors.
+    }
+  }
+
+  void _applySnapshot(HomeSnapshot snapshot) {
+    final summary = snapshot.wordOfDay;
+    final entry = snapshot.wordOfDayEntry;
+    if (summary != null && entry != null) {
+      _wordOfDay = _WordOfDay(summary, entry);
+    }
+    _picks = snapshot.picks;
+  }
+
+  /// Today's word and picks, from the on-device cache when it has them.
+  Future<void> _loadHome() async {
+    final source = _homeSource;
+    if (source == null) {
+      await _loadWordOfTheDay();
+      await _loadPicks();
+      return;
+    }
+    try {
+      final snapshot = await source.getHomeSnapshot(DateTime.now());
+      if (!mounted) return;
+      setState(() {
+        _applySnapshot(snapshot);
+        _wordOfDayDone = true;
+      });
+    } on Exception {
+      if (mounted) setState(() => _wordOfDayDone = true);
     }
   }
 
@@ -205,8 +248,7 @@ class HomeTabState extends State<HomeTab> {
       _wordOfDay = null;
       _wordOfDayDone = false;
     });
-    unawaited(_loadWordOfTheDay());
-    unawaited(_loadPicks());
+    unawaited(_loadHome());
     messenger
       ..hideCurrentSnackBar()
       ..showSnackBar(
@@ -221,7 +263,7 @@ class HomeTabState extends State<HomeTab> {
                 _wordOfDay = null;
                 _wordOfDayDone = false;
               });
-              unawaited(_loadWordOfTheDay());
+              unawaited(_loadHome());
             },
           ),
         ),

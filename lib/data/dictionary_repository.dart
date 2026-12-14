@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -99,13 +100,35 @@ abstract interface class ExploreDataSource {
   Future<void> clearRecents();
 }
 
+/// What the home screen shows: today's word and picks, ready to display.
+class HomeSnapshot {
+  const HomeSnapshot({
+    required this.wordOfDay,
+    required this.wordOfDayEntry,
+    required this.picks,
+  });
+
+  final EntrySummary? wordOfDay;
+  final DictionaryEntry? wordOfDayEntry;
+  final List<EntrySummary> picks;
+}
+
+/// Today's home content, remembered on the device so it opens instantly.
+abstract interface class HomeDataSource {
+  Future<HomeSnapshot> getHomeSnapshot(DateTime date);
+}
+
 /// Bump this whenever a file in assets/dictionary is replaced. While it
 /// matches the installed copy, startup skips reading the databases out of the
 /// asset bundle (several MB each time) and opens the installed files directly.
 const _assetRevision = '1';
 
 class DictionaryRepository
-    implements DictionaryDataSource, WordOfDayDataSource, ExploreDataSource {
+    implements
+        DictionaryDataSource,
+        WordOfDayDataSource,
+        ExploreDataSource,
+        HomeDataSource {
   final _entryCache = <int, DictionaryEntry>{};
   Database? _headwordsDatabase;
   Database? _translationsDatabase;
@@ -168,7 +191,7 @@ class DictionaryRepository
       );
       _userDatabase = await openDatabase(
         userDatabasePath,
-        version: 3,
+        version: 4,
         onCreate: (database, version) async {
           await database.execute(
             'CREATE TABLE favorites (word TEXT PRIMARY KEY)',
@@ -179,6 +202,10 @@ class DictionaryRepository
           await database.execute(
             'CREATE TABLE recents '
             '(word TEXT PRIMARY KEY, visited_at INTEGER NOT NULL)',
+          );
+          await database.execute(
+            'CREATE TABLE daily_cache (day INTEGER PRIMARY KEY, '
+            'wotd_id INTEGER, pick_ids TEXT NOT NULL)',
           );
         },
         onUpgrade: (database, oldVersion, newVersion) async {
@@ -192,6 +219,12 @@ class DictionaryRepository
             await database.execute(
               'CREATE TABLE IF NOT EXISTS recents '
               '(word TEXT PRIMARY KEY, visited_at INTEGER NOT NULL)',
+            );
+          }
+          if (oldVersion < 4) {
+            await database.execute(
+              'CREATE TABLE IF NOT EXISTS daily_cache (day INTEGER PRIMARY KEY, '
+              'wotd_id INTEGER, pick_ids TEXT NOT NULL)',
             );
           }
         },
@@ -566,6 +599,8 @@ class DictionaryRepository
       where: 'word = ?',
       whereArgs: [word],
     );
+    // Un-hiding can bring an earlier word back, so rebuild the daily picks.
+    await _userData.delete('daily_cache');
   }
 
   @override
@@ -736,6 +771,95 @@ class DictionaryRepository
     }
     final summaries = await _summariesForEntries(picked);
     return summaries.where((summary) => summary.firstMeaning != null).toList();
+  }
+
+  // ---- Daily cache: today and tomorrow are worked out ahead of time ----
+
+  static int _dayNumber(DateTime date) =>
+      DateTime.utc(date.year, date.month, date.day).millisecondsSinceEpoch ~/
+      Duration.millisecondsPerDay;
+
+  @override
+  Future<HomeSnapshot> getHomeSnapshot(DateTime date) async {
+    await open();
+    final snapshot = await _homeFor(date);
+    // Get tomorrow ready now, so the next morning opens instantly too.
+    final tomorrow = DateTime(date.year, date.month, date.day + 1);
+    unawaited(_homeFor(tomorrow).then<void>((_) {}, onError: (Object _) {}));
+    return snapshot;
+  }
+
+  Future<HomeSnapshot> _homeFor(DateTime date) async {
+    final day = _dayNumber(date);
+    final hidden = (await getHiddenWords())
+        .map((word) => word.toLowerCase())
+        .toSet();
+
+    EntrySummary? wordOfDay;
+    var picks = const <EntrySummary>[];
+    var cached = false;
+
+    final rows = await _userData.query(
+      'daily_cache',
+      where: 'day = ?',
+      whereArgs: [day],
+      limit: 1,
+    );
+    if (rows.isNotEmpty) {
+      final row = rows.first;
+      final wotdId = row['wotd_id'] as int?;
+      final pickIds = [
+        for (final part in (row['pick_ids']! as String).split(','))
+          if (part.isNotEmpty) int.parse(part),
+      ];
+      if (wotdId != null) {
+        final found = await _summariesForIds([wotdId]);
+        if (found.isNotEmpty) wordOfDay = found.first;
+      }
+      picks = (await _summariesForIds(pickIds))
+          .where((pick) => !hidden.contains(pick.word.toLowerCase()))
+          .toList();
+      // A word hidden after it was cached is simply replaced.
+      cached =
+          wordOfDay != null && !hidden.contains(wordOfDay.word.toLowerCase());
+    }
+
+    if (!cached) {
+      wordOfDay = await getWordOfTheDay(date);
+      picks = await getDailyPicks(date, 8);
+      await _userData.insert('daily_cache', {
+        'day': day,
+        'wotd_id': wordOfDay?.id,
+        'pick_ids': picks.map((pick) => pick.id).join(','),
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      await _userData.delete(
+        'daily_cache',
+        where: 'day < ?',
+        whereArgs: [day - 1],
+      );
+    }
+
+    final entry = wordOfDay == null ? null : await getEntry(wordOfDay.id);
+    return HomeSnapshot(
+      wordOfDay: wordOfDay,
+      wordOfDayEntry: entry,
+      picks: picks,
+    );
+  }
+
+  Future<List<EntrySummary>> _summariesForIds(List<int> ids) async {
+    if (ids.isEmpty) return const [];
+    final rows = await _headwords.query(
+      'entries',
+      columns: ['id', 'word'],
+      where: 'id IN (${List.filled(ids.length, '?').join(', ')})',
+      whereArgs: ids,
+    );
+    final byId = {for (final row in rows) row['id']! as int: row};
+    return _summariesForEntries([
+      for (final id in ids)
+        if (byId[id] case final row?) row,
+    ]);
   }
 
   String _escapeLike(String value) => value

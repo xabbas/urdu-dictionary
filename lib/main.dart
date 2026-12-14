@@ -11,18 +11,28 @@ import 'practice_tab.dart';
 import 'profile_tab.dart';
 import 'word_detail_page.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final repository = DictionaryRepository();
-  // Start opening the databases while the first frame is being built.
-  unawaited(repository.open().then<void>((_) {}, onError: (Object _) {}));
-  runApp(LafzApp(repository: repository));
+
+  // Open the databases and get today's word and picks ready before the first
+  // frame, so the home screen never appears empty. Both are quick once the
+  // databases are installed and today's content is cached.
+  HomeSnapshot? home;
+  try {
+    await repository.open();
+    home = await repository.getHomeSnapshot(DateTime.now());
+  } on Object {
+    // The home screen will retry and show the error itself.
+  }
+  runApp(LafzApp(repository: repository, initialHome: home));
 }
 
 class LafzApp extends StatefulWidget {
-  const LafzApp({super.key, required this.repository});
+  const LafzApp({super.key, required this.repository, this.initialHome});
 
   final DictionaryDataSource repository;
+  final HomeSnapshot? initialHome;
 
   @override
   State<LafzApp> createState() => _LafzAppState();
@@ -41,6 +51,7 @@ class _LafzAppState extends State<LafzApp> {
       darkTheme: lafzTheme(Brightness.dark),
       home: LafzShell(
         repository: widget.repository,
+        initialHome: widget.initialHome,
         themeMode: _themeMode,
         onThemeModeChanged: (mode) => setState(() => _themeMode = mode),
       ),
@@ -53,11 +64,13 @@ class LafzShell extends StatefulWidget {
   const LafzShell({
     super.key,
     required this.repository,
+    this.initialHome,
     required this.themeMode,
     required this.onThemeModeChanged,
   });
 
   final DictionaryDataSource repository;
+  final HomeSnapshot? initialHome;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeModeChanged;
 
@@ -152,6 +165,7 @@ class _LafzShellState extends State<LafzShell> {
             HomeTab(
               key: _homeKey,
               repository: widget.repository,
+              initialHome: widget.initialHome,
               onOpenEntry: _openEntry,
             ),
             BrowseTab(
